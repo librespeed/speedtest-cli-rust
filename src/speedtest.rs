@@ -116,10 +116,11 @@ pub async fn run(cli: &Cli) -> anyhow::Result<()> {
     }
 
     // Read here rather than left to the TLS backend, so an unreadable bundle
-    // is reported the way the Go client reports it: the error on its own.
+    // is reported the way the Go client reports it: the error from opening
+    // the file, after the prefix every other error gets.
     if let Some(path) = &cli.ca_cert {
         if let Err(e) = read_file(path, u64::MAX) {
-            output::fatal(e);
+            anyhow::bail!(e);
         }
     }
 
