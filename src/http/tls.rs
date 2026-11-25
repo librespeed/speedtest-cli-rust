@@ -261,7 +261,7 @@ mod imp {
         let certs = rustls_pki_types::CertificateDer::pem_slice_iter(&pem)
             .collect::<Result<Vec<_>, _>>()?;
         if certs.is_empty() {
-            bail!("no certificates found in {}", path.display());
+            bail!("no certificate found in {}", path.display());
         }
         Ok(certs)
     }
@@ -274,9 +274,9 @@ mod imp {
         if tls.skip_verify {
             // Say so rather than ignoring the bundle in silence: a run that
             // named a CA file and verified nothing looks like a run that
-            // verified against that file.
+            // verified against that file. The bundle is not parsed, so one
+            // without a certificate is no error here, as in the Go client.
             if let Some(path) = tls.ca_cert {
-                read_ca_bundle(path)?;
                 crate::write_error!(
                     "--skip-cert-verify overrides --ca-cert: {} is not used\n",
                     path.display()
@@ -362,18 +362,30 @@ mod imp {
             builder.danger_accept_invalid_hostnames(true);
         }
 
-        if let Some(path) = tls.ca_cert {
-            let pem = std::fs::read(path)
-                .with_context(|| format!("cannot read CA certificate bundle {}", path.display()))?;
-            let certs = split_pem(&pem);
-            if certs.is_empty() {
-                bail!("no certificates found in {}", path.display());
+        match tls.ca_cert {
+            // As in the rustls build, the bundle is named and not parsed, so
+            // one without a certificate is no error here, as in the Go client.
+            Some(path) if tls.skip_verify => {
+                crate::write_error!(
+                    "--skip-cert-verify overrides --ca-cert: {} is not used\n",
+                    path.display()
+                );
             }
-            for cert in certs {
-                builder.add_root_certificate(native_tls::Certificate::from_pem(&cert)?);
+            Some(path) => {
+                let pem = std::fs::read(path).with_context(|| {
+                    format!("cannot read CA certificate bundle {}", path.display())
+                })?;
+                let certs = split_pem(&pem);
+                if certs.is_empty() {
+                    bail!("no certificate found in {}", path.display());
+                }
+                for cert in certs {
+                    builder.add_root_certificate(native_tls::Certificate::from_pem(&cert)?);
+                }
+                // `--ca-cert` replaces the system trust store, as it does in the Go version.
+                builder.disable_built_in_roots(true);
             }
-            // `--ca-cert` replaces the system trust store, as it does in the Go version.
-            builder.disable_built_in_roots(true);
+            None => {}
         }
 
         if cfg!(feature = "http2") && tls.http2 {

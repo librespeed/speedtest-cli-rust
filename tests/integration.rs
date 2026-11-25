@@ -1061,6 +1061,49 @@ fn unreadable_files_are_reported_the_way_the_go_client_reports_them() {
     );
 }
 
+// A bundle without a certificate would fail every HTTPS request, so it ends
+// the run, unless verification is off and the bundle is not used. Both TLS
+// backends behave alike, and the same as the Go client.
+#[test]
+fn a_ca_bundle_without_a_certificate_is_refused_unless_verification_is_off() {
+    let backend = MockBackend::start();
+    let list = backend.server_list("no-certificate");
+    let path = list.to_str().unwrap();
+
+    let out = run(&["--ca-cert", path, "--local-json", path, "--list"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.ends_with(&format!(
+            "Terminated due to error: no certificate found in {path}\n"
+        )),
+        "{stderr}"
+    );
+    assert!(stdout_of(&out).is_empty());
+
+    let out = run(&[
+        "--ca-cert",
+        path,
+        "--skip-cert-verify",
+        "--local-json",
+        path,
+        "--list",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&format!(
+            "--skip-cert-verify overrides --ca-cert: {path} is not used\n"
+        )),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 // clap's layout, the Go client's wording for every option.
 #[test]
 fn help_carries_the_go_clients_option_texts() {
