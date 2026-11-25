@@ -261,7 +261,7 @@ mod imp {
         let certs = rustls_pki_types::CertificateDer::pem_slice_iter(&pem)
             .collect::<Result<Vec<_>, _>>()?;
         if certs.is_empty() {
-            bail!("no certificate found in {}", path.display());
+            bail!("no usable PEM certificate found in {}", path.display());
         }
         Ok(certs)
     }
@@ -377,7 +377,7 @@ mod imp {
                 })?;
                 let certs = split_pem(&pem);
                 if certs.is_empty() {
-                    bail!("no certificate found in {}", path.display());
+                    bail!("no usable PEM certificate found in {}", path.display());
                 }
                 for cert in certs {
                     builder.add_root_certificate(native_tls::Certificate::from_pem(&cert)?);

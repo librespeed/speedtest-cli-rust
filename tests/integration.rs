@@ -967,11 +967,14 @@ fn unreadable_files_are_reported_the_way_the_go_client_reports_them() {
         "{stderr}"
     );
 
-    // An unreadable CA bundle ends the run with the error on its own.
+    // An unreadable CA bundle ends the run like any other error.
     let out = run(&["--ca-cert", missing, "--list"]);
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.starts_with(&format!("open {missing}: ")), "{stderr}");
+    assert!(
+        stderr.starts_with(&format!("Terminated due to error: open {missing}: ")),
+        "{stderr}"
+    );
     assert_eq!(stderr.lines().count(), 1, "{stderr}");
     #[cfg(unix)]
     assert!(
@@ -994,7 +997,7 @@ fn a_ca_bundle_without_a_certificate_is_refused_unless_verification_is_off() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.ends_with(&format!(
-            "Terminated due to error: no certificate found in {path}\n"
+            "Terminated due to error: no usable PEM certificate found in {path}\n"
         )),
         "{stderr}"
     );
