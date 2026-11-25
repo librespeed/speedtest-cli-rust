@@ -678,8 +678,8 @@ fn out_of_range_numeric_options_are_rejected() {
     }
 }
 
-// Zero is not a number the Go client refuses, apart from --concurrent, which it
-// refuses in words of its own.
+// Zero is not a number the Go client refuses, apart from --concurrent and
+// --upload-size, which it refuses in words of its own.
 #[test]
 fn concurrent_zero_is_refused_with_the_go_clients_message() {
     let out = run(&["--concurrent", "0", "--list"]);
@@ -691,11 +691,86 @@ fn concurrent_zero_is_refused_with_the_go_clients_message() {
     assert!(stdout_of(&out).is_empty());
 }
 
-// --duration 0, --chunks 0 and --upload-size 0 run, as they do in the Go
-// client: each phase runs only its ramp-up, and the report says what that
-// moved.
+// The bounds are checked before any server is asked, so the backend never
+// sees a request.
 #[test]
-fn zero_duration_chunks_and_upload_size_still_produce_a_report() {
+fn an_upload_size_out_of_range_is_refused_with_the_go_clients_message() {
+    let backend = MockBackend::start();
+    let list = backend.server_list("size");
+    for (size, line) in [
+        ("0", "Upload size cannot be lower than 1 KiB: 0 is given"),
+        (
+            "2097152",
+            "Upload size cannot be more than 2097151 KiB: 2097152 is given",
+        ),
+    ] {
+        let out = run(&[
+            "--upload-size",
+            size,
+            "--local-json",
+            list.to_str().unwrap(),
+        ]);
+        assert_eq!(out.status.code(), Some(1), "--upload-size {size}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            format!("{line}\nTerminated due to error: invalid upload size setting\n")
+        );
+        assert!(stdout_of(&out).is_empty());
+    }
+}
+
+// The size is checked only where a payload is allocated from it.
+#[test]
+fn an_upload_size_that_is_not_used_is_not_checked() {
+    let backend = MockBackend::start();
+    let list = backend.server_list("unused");
+    for unused in ["--no-upload", "--no-pre-allocate"] {
+        for size in ["0", "2097152"] {
+            let argv = [
+                "--server",
+                "1",
+                "--no-icmp",
+                "--duration",
+                "0",
+                unused,
+                "--upload-size",
+                size,
+                "--local-json",
+                list.to_str().unwrap(),
+            ];
+            let out = run(&argv);
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{argv:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    // Listing the servers uploads nothing either.
+    for size in ["0", "2097152"] {
+        let argv = [
+            "--upload-size",
+            size,
+            "--local-json",
+            list.to_str().unwrap(),
+            "--list",
+        ];
+        let out = run(&argv);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{argv:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+// --duration 0 and --chunks 0 run, as they do in the Go client: each phase
+// runs only its ramp-up, and the report says what that moved.
+#[test]
+fn zero_duration_and_chunks_still_produce_a_report() {
     let backend = MockBackend::start();
     let list = backend.server_list("zero");
 
@@ -708,8 +783,6 @@ fn zero_duration_chunks_and_upload_size_still_produce_a_report() {
         "--duration",
         "0",
         "--chunks",
-        "0",
-        "--upload-size",
         "0",
         "--json",
     ]);

@@ -17,7 +17,7 @@
 //!
 //! ```sh
 //! git clone https://github.com/librespeed/speedtest-cli go-client
-//! git -C go-client checkout 7e6a359cdda8fc0a452ad060982bf77e61be4d31
+//! git -C go-client checkout 7a9af2aa415c730aa36c630b792fdfdc20ffa603
 //! (cd go-client && go build -o librespeed-go .)
 //! LIBRESPEED_GO_BIN=$PWD/go-client/librespeed-go cargo test --test parity
 //! ```

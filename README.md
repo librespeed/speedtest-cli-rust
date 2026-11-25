@@ -172,9 +172,8 @@ deliberately different.
   on Linux only. `--fwmark` stays Linux-only (`SO_MARK`).
 - **Numbers the Go client cannot act on are refused.** A negative value,
   a duration or timeout past the `time.Duration` range, and a count, size or
-  mark past 32 bits are out of range. Go panics on `--upload-size -1`.
-  A negative `--server` or `--exclude` is still taken, so `--server -1` tests
-  every server as it does in Go.
+  mark past 32 bits are out of range. A negative `--server` or `--exclude`
+  is still taken, so `--server -1` tests every server as it does in Go.
 - **CSV quoting follows the csv crate.** Only the delimiter, a quote or a line
   break causes quoting. Go also quotes a field that starts with a space or is
   exactly `\.`.

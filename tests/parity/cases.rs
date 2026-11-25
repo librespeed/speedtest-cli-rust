@@ -11,7 +11,7 @@ use crate::compare::View;
 
 /// The commit of librespeed/speedtest-cli the expectations were recorded
 /// against. CI builds exactly this one; keep `.github/workflows/ci.yml` in step.
-pub const GO_COMMIT: &str = "7e6a359cdda8fc0a452ad060982bf77e61be4d31";
+pub const GO_COMMIT: &str = "7a9af2aa415c730aa36c630b792fdfdc20ffa603";
 
 /// Why a difference is there: the words of README.md that explain it, so a
 /// difference nobody documented cannot be declared.
@@ -611,6 +611,15 @@ fn numbers() -> Vec<Case> {
             SERVERS,
             &[
                 "--duration", "0", "--server", "1", "--upload-size", "0", "--no-download",
+                "--json", "--debug",
+            ],
+        ),
+        listed("upload_size_max", SERVERS, &["--upload-size", "2097152"]),
+        listed(
+            "upload_size_0_unused",
+            SERVERS,
+            &[
+                "--duration", "0", "--server", "1", "--upload-size", "0", "--no-upload",
                 "--json", "--debug",
             ],
         ),
