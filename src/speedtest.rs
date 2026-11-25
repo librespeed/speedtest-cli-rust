@@ -32,6 +32,11 @@ const PING_WORKERS: usize = 10;
 /// exhaust memory on a router.
 const MAX_LOCAL_JSON: u64 = 8 * 1024 * 1024;
 
+/// The largest `--upload-size`, in KiB: the Go client's limit, the most whose
+/// byte count fits an `i32`, just under 2 GiB. The same limit holds on every
+/// system, so a value that works on one works on another.
+const MAX_UPLOAD_SIZE: u32 = i32::MAX as u32 / 1024;
+
 /// Which URL scheme the server list entries are forced to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ForceScheme {
@@ -91,6 +96,23 @@ pub async fn run(cli: &Cli) -> anyhow::Result<()> {
     if cli.concurrent == 0 {
         write_error!("Concurrent requests cannot be lower than 1: 0 is given\n");
         anyhow::bail!("invalid concurrent requests setting");
+    }
+
+    // The upload payload is allocated in one piece of that many KiB. The size
+    // is not used where there is no upload or no payload to allocate, and
+    // neither where the run only lists the servers.
+    if !cli.no_upload && !cli.no_pre_allocate && !cli.list {
+        let size = cli.upload_size;
+        if size < 1 {
+            write_error!("Upload size cannot be lower than 1 KiB: {size} is given\n");
+            anyhow::bail!("invalid upload size setting");
+        }
+        if size > MAX_UPLOAD_SIZE {
+            write_error!(
+                "Upload size cannot be more than {MAX_UPLOAD_SIZE} KiB: {size} is given\n"
+            );
+            anyhow::bail!("invalid upload size setting");
+        }
     }
 
     // Read here rather than left to the TLS backend, so an unreadable bundle

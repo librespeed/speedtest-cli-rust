@@ -464,12 +464,10 @@ impl Server {
 
         let mut counter = BytesCounter::new();
         counter.set_mebi(opts.use_mebi);
-        counter.set_upload_size(opts.upload_size);
         // The body counts frames as hyper takes them, which runs ahead of what
         // the connections have written; this is what keeps the total from
         // reporting the difference as sent.
         counter.set_wire(client.wire());
-        let counter = Arc::new(counter);
 
         // Pre-allocating one random blob and reusing it keeps the CPU out of the
         // measurement; --no-pre-allocate streams endless random data instead.
@@ -480,8 +478,12 @@ impl Server {
             );
             None
         } else {
+            // Only a payload uses the size. Without one it is not checked, and
+            // scaling it to bytes could overflow a 32-bit usize.
+            counter.set_upload_size(opts.upload_size);
             Some(Bytes::from(random_data(counter.upload_size())))
         };
+        let counter = Arc::new(counter);
 
         let url = url_join_path(&self.get_url()?, &self.upload_url);
 
