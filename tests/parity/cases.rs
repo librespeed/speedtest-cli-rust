@@ -659,6 +659,8 @@ fn files() -> Vec<Case> {
             ],
         ),
         listed("ca_cert_missing", SERVERS, &["--ca-cert", MISSING, "--list"]),
+        // A server list is a file without a certificate.
+        listed("ca_cert_no_certificate", SERVERS, &["--ca-cert", EMPTY, "--list"]),
         case("local_json_missing", &["--local-json", MISSING, "--no-icmp", "--list"]),
         case("local_json_dir", &["--local-json", "@FIX@", "--no-icmp", "--list"]),
         case("local_json_bad", &["--local-json", BAD, "--no-icmp", "--list"])
