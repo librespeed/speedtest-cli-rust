@@ -735,8 +735,6 @@ fn command_lines_the_go_client_accepts_are_not_rejected() {
     for args in [
         vec!["--concurrent=100"],
         vec!["--timeout=0"],
-        vec!["--ipv4", "--ipv6"],
-        vec!["--secure", "--insecure"],
         vec!["--upload-size=70000"],
         vec!["--duration=4000"],
         vec!["--chunks=200000"],
@@ -745,6 +743,30 @@ fn command_lines_the_go_client_accepts_are_not_rejected() {
         argv.extend(["--local-json", list.to_str().unwrap(), "--list"]);
         let out = run(&argv);
         assert_eq!(out.status.code(), Some(0), "{args:?} was rejected");
+    }
+}
+
+#[test]
+fn contradicting_options_are_refused_with_the_go_clients_message() {
+    let backend = MockBackend::start();
+    let list = backend.server_list("contradicting");
+    for (args, first, second) in [
+        (vec!["--ipv4", "--ipv6"], "ipv4", "ipv6"),
+        (vec!["-6", "-4"], "ipv4", "ipv6"),
+        (vec!["--secure", "--insecure"], "secure", "insecure"),
+        (vec!["--simple", "--json"], "simple", "json"),
+        (vec!["--csv", "--simple"], "simple", "csv"),
+        (vec!["--simple", "--json-stream"], "simple", "json-stream"),
+    ] {
+        let mut argv = args.clone();
+        argv.extend(["--local-json", list.to_str().unwrap(), "--list"]);
+        let out = run(&argv);
+        assert_eq!(out.status.code(), Some(1), "{args:?} was accepted");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            format!("Terminated due to error: incompatible options '{first}' and '{second}'\n")
+        );
+        assert!(stdout_of(&out).is_empty(), "{args:?}");
     }
 }
 

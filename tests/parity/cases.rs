@@ -11,7 +11,7 @@ use crate::compare::View;
 
 /// The commit of librespeed/speedtest-cli the expectations were recorded
 /// against. CI builds exactly this one; keep `.github/workflows/ci.yml` in step.
-pub const GO_COMMIT: &str = "8aefd77bd4bde428cd86d3622102f0ac0443d96e";
+pub const GO_COMMIT: &str = "7e6a359cdda8fc0a452ad060982bf77e61be4d31";
 
 /// Why a difference is there: the words of README.md that explain it, so a
 /// difference nobody documented cannot be declared.
@@ -521,6 +521,11 @@ fn usage() -> Vec<Case> {
             SERVERS,
             &["--source", "1.2.3.4", "--interface", "lo0", "--list"],
         ),
+        listed("ipv4_and_ipv6", SERVERS, &["--ipv4", "--ipv6", "--list"]),
+        listed("secure_and_insecure", SERVERS, &["--secure", "--insecure", "--list"]),
+        listed("simple_and_json", SERVERS, &["--simple", "--json", "--list"]),
+        listed("simple_and_csv", SERVERS, &["--simple", "--csv", "--list"]),
+        listed("simple_and_json_stream", SERVERS, &["--simple", "--json-stream", "--list"]),
         listed("telemetry_level_bad", SERVERS, &["--telemetry-level", "bogus", "--list"]),
         case("help_and_bogus", &["--help", "--bogus-flag"]).view(View::Help)
         .stdout(

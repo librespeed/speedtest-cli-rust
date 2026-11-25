@@ -59,6 +59,21 @@ pub async fn run(cli: &Cli) -> anyhow::Result<()> {
         anyhow::bail!("incompatible options 'source' and 'interface'");
     }
 
+    // These pairs contradict each other: only one address family and one
+    // scheme can be forced, and --simple would print its lines into the JSON,
+    // the CSV or the event stream.
+    for (first, second, both) in [
+        ("ipv4", "ipv6", cli.ipv4 && cli.ipv6),
+        ("secure", "insecure", cli.secure && cli.insecure),
+        ("simple", "json", cli.simple && cli.json),
+        ("simple", "csv", cli.simple && cli.csv),
+        ("simple", "json-stream", cli.simple && cli.json_stream),
+    ] {
+        if both {
+            anyhow::bail!("incompatible options '{first}' and '{second}'");
+        }
+    }
+
     if cli.http2 && !cfg!(feature = "http2") {
         anyhow::bail!("this build has no HTTP/2 support, so --http2 cannot be used");
     }
