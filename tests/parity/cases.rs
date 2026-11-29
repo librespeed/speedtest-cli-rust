@@ -88,6 +88,11 @@ pub const UNEXERCISED: &[&str] = &[
     // tests/integration.rs runs a POSIX rule.
     "**A POSIX rule in `TZ` sets the clock.**",
     "**Go's command line quirks are not copied.**",
+    // The pinned Go client does not look where an upload URL redirects, so
+    // no case here can set the two rules side by side.
+    // `same_server_keeps_the_host_and_port_and_may_move_to_https` in
+    // src/defs/server.rs covers this client's rule.
+    "**An upload redirect is compared as a parsed URL.**",
 ];
 
 type Lines = &'static [&'static str];

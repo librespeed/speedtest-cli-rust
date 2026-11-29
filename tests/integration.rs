@@ -1451,6 +1451,127 @@ fn a_refused_transfer_moves_the_run_on_to_the_next_server() {
     );
 }
 
+/// Serves every request on its own thread with `answer`, which gets the
+/// method, the path and the Host header and returns the whole response.
+/// Requests are expected without a body.
+fn tiny_server<F>(answer: F) -> SocketAddr
+where
+    F: Fn(&str, &str, &str) -> String + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind tiny server");
+    let addr = listener.local_addr().expect("tiny server address");
+    let answer = Arc::new(answer);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let answer = answer.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone()?);
+                let mut line = String::new();
+                reader.read_line(&mut line)?;
+                let mut host = String::new();
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header)? == 0 || header.trim_end().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = header.to_ascii_lowercase().strip_prefix("host:") {
+                        host = v.trim().to_string();
+                    }
+                }
+                let mut parts = line.split_whitespace();
+                let (method, path) = (
+                    parts.next().unwrap_or_default(),
+                    parts.next().unwrap_or_default(),
+                );
+                stream.write_all(answer(method, path, &host).as_bytes())?;
+                stream.flush()
+            });
+        }
+    });
+    addr
+}
+
+// A server whose probe is redirected gets its upload where the upload URL
+// redirects, but only on the same server. A redirect to another one ends the
+// upload test, and not a request of any kind goes there.
+#[test]
+fn a_redirected_upload_stays_with_its_server() {
+    const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let elsewhere = Arc::new(AtomicUsize::new(0));
+    let seen = elsewhere.clone();
+    let other = tiny_server(move |_, _, _| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        OK.to_string()
+    });
+
+    // A response without a body, with the given status and headers.
+    fn head(status: &str, headers: &str) -> String {
+        format!("HTTP/1.1 {status}\r\n{headers}Content-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+    let posts = Arc::new(AtomicUsize::new(0));
+    let counted = posts.clone();
+    let front = tiny_server(move |method, path, _| match (method, path) {
+        ("POST", _) => {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let to = format!("Location: http://{other}{path}\r\n");
+            head("307 Temporary Redirect", &to)
+        }
+        (_, "/empty.php") => head("301 Moved Permanently", "Location: /moved.php\r\n"),
+        (_, "/getIP.php") => {
+            let json = r#"{"processedString":"127.0.0.1 - localhost","rawIspInfo":""}"#;
+            let length = json.len();
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{json}"
+            )
+        }
+        _ => OK.to_string(),
+    });
+
+    let list = write_transfer_list(
+        "redirected-upload",
+        &[(
+            1,
+            "Front",
+            format!("http://{front}/"),
+            "garbage.php",
+            "empty.php",
+        )],
+    );
+    let out = run(&[
+        "--local-json",
+        list.to_str().unwrap(),
+        "--server",
+        "1",
+        "--no-icmp",
+        "--no-download",
+        "--duration",
+        "1",
+        "--upload-size",
+        "16",
+        "--json",
+    ]);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert_eq!(stdout_of(&out), "", "no report");
+    let msg = failure(&out);
+    assert!(
+        msg.ends_with("the upload URL redirects to another server"),
+        "{msg}"
+    );
+    assert_eq!(
+        elsewhere.load(Ordering::SeqCst),
+        0,
+        "a request went to the other server"
+    );
+    assert_eq!(
+        posts.load(Ordering::SeqCst),
+        1,
+        "one empty POST asked where the upload URL is"
+    );
+}
+
 // A backend answering its probe wrongly is down, and the error says what it
 // answered: a wrong status (even with an error page), otherwise the body.
 #[test]

@@ -182,6 +182,10 @@ deliberately different.
   connection or a JSON syntax error, reads differently.
 - **A server URL's scheme keeps its case.** Go lowercases `HTTP://` when it
   parses the list.
+- **An upload redirect is compared as a parsed URL.** The upload follows a
+  redirect that stays on the listed host and port. Go compares the two as
+  written, so it refuses `http://example.com:80` redirecting to
+  `https://example.com`, or a host in another letter case. Both pass here.
 - **A POSIX rule in `TZ` sets the clock.** With `TZ=CET-1CEST,M3.5.0,M10.5.0/3`
   the report timestamps and the telemetry log follow the rule, as 1.2.1 did.
   Go takes only a zone name or file from `TZ` and writes UTC for a rule.
