@@ -36,6 +36,8 @@ pub struct ConnectionFacts {
     /// What the TLS handshake settled on, absent over plain HTTP and on a
     /// TLS backend that does not report it.
     pub tls: Option<TlsFacts>,
+    /// Whether the request was redirected before this answer.
+    pub redirected: bool,
 }
 
 impl ConnectionFacts {
@@ -43,9 +45,14 @@ impl ConnectionFacts {
         Self {
             peer: resp.extensions().get::<connector::PeerAddr>().map(|p| p.0),
             tls: resp.extensions().get::<TlsFacts>().cloned(),
+            redirected: resp.extensions().get::<Redirected>().is_some(),
         }
     }
 }
+
+/// Marks a response that answered a redirected request.
+#[derive(Clone, Copy, Debug)]
+struct Redirected;
 
 /// The redirect that is an error instead of being followed, as in Go's
 /// `http.Client`: the tenth, so at most ten requests go out.
@@ -334,6 +341,19 @@ impl HttpClient {
         headers: &[(HeaderName, HeaderValue)],
         body: RequestBody,
     ) -> anyhow::Result<Response<Incoming>> {
+        self.send(method, url, headers, body, true).await
+    }
+
+    /// `request`, or with `follow` false a single request whose redirect is
+    /// returned as its answer.
+    async fn send(
+        &self,
+        method: Method,
+        url: &Url,
+        headers: &[(HeaderName, HeaderValue)],
+        body: RequestBody,
+        follow: bool,
+    ) -> anyhow::Result<Response<Incoming>> {
         // Go decides this on the original request, not on each hop.
         let replayable = !matches!(body, RequestBody::Stream(_));
         // None once a 301, 302 or 303 has dropped the body.
@@ -372,8 +392,14 @@ impl HttpClient {
                 Some(RequestBody::Stream(stream)) => std::mem::replace(stream, empty_body()),
                 Some(RequestBody::Empty) | None => empty_body(),
             };
-            let resp = self.inner.request(builder.body(outgoing)?).await?;
+            let mut resp = self.inner.request(builder.body(outgoing)?).await?;
             sent += 1;
+            if sent > 1 {
+                resp.extensions_mut().insert(Redirected);
+            }
+            if !follow {
+                return Ok(resp);
+            }
 
             let keeps_body = match resp.status() {
                 StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND | StatusCode::SEE_OTHER => false,
@@ -521,6 +547,19 @@ impl HttpClient {
         // Speed tests must measure the wire, not a decompressed stream.
         let headers = vec![(ACCEPT_ENCODING, HeaderValue::from_static("identity"))];
         self.request(method, url, &headers, body).await
+    }
+
+    /// `send_streaming` without following a redirect: the redirect is the
+    /// answer. For the upload, whose body a 301, 302 or 303 would drop and a
+    /// 307 or 308 cannot have sent again.
+    pub async fn send_streaming_once(
+        &self,
+        method: Method,
+        url: &Url,
+        body: RequestBody,
+    ) -> anyhow::Result<Response<Incoming>> {
+        let headers = vec![(ACCEPT_ENCODING, HeaderValue::from_static("identity"))];
+        self.send(method, url, &headers, body, false).await
     }
 }
 

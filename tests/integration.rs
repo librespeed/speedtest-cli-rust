@@ -1337,6 +1337,120 @@ fn a_server_that_is_down_fails_the_run_in_every_mode() {
     }
 }
 
+/// Writes a server list whose entries name their own transfer URLs, `(id,
+/// name, server URL, download URL, upload URL)`, and returns its path.
+fn write_transfer_list(name: &str, servers: &[(i64, &str, String, &str, &str)]) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "librespeed-cli-test-{name}-{}.json",
+        std::process::id()
+    ));
+    let entries: Vec<String> = servers
+        .iter()
+        .map(|(id, name, url, dl, ul)| {
+            format!(
+                r#"{{"name":"{name}","server":"{url}","id":{id},"dlURL":"{dl}","ulURL":"{ul}","pingURL":"empty.php","getIpURL":"getIP.php","sponsorName":"","sponsorURL":""}}"#
+            )
+        })
+        .collect();
+    std::fs::write(&path, format!("[{}]", entries.join(","))).expect("write server list");
+    path
+}
+
+// A server whose download or upload is refused gives no result. With one
+// server the run ends with that alone, as in the Go client, with no "Failed to
+// get" line before it.
+#[test]
+fn a_refused_transfer_fails_the_run_with_its_status() {
+    let backend = MockBackend::start();
+    for (dl, ul, phase, skip) in [
+        ("error-page.php", "empty.php", "download", "--no-upload"),
+        ("garbage.php", "error-page.php", "upload", "--no-download"),
+    ] {
+        let list = write_transfer_list("refused", &[(1, "Refusing", backend.url(), dl, ul)]);
+        let out = run(&[
+            "--local-json",
+            list.to_str().unwrap(),
+            "--server",
+            "1",
+            "--no-icmp",
+            "--duration",
+            "1",
+            skip,
+            "--json",
+        ]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{phase}: {stderr}");
+        assert_eq!(stdout_of(&out), "", "{phase}: no report");
+        assert_eq!(
+            failure(&out),
+            format!(
+                "Selected server Refusing (127.0.0.1) gave no result: the {phase} request returned HTTP 404 Not Found"
+            )
+        );
+        assert!(!stderr.contains("Failed to get"), "{phase}: {stderr}");
+    }
+}
+
+// With several servers, one whose transfer is refused is named and the run
+// goes on to the next. When none gives a result, each is named with its
+// cause.
+#[test]
+fn a_refused_transfer_moves_the_run_on_to_the_next_server() {
+    let backend = MockBackend::start();
+    let list = write_transfer_list(
+        "refused-next",
+        &[
+            (1, "Refusing", backend.url(), "error-page.php", "empty.php"),
+            (2, "Good", backend.url(), "garbage.php", "empty.php"),
+            (3, "Dead", dead_url(), "garbage.php", "empty.php"),
+        ],
+    );
+    let base = [
+        "--local-json",
+        list.to_str().unwrap(),
+        "--no-icmp",
+        "--duration",
+        "1",
+        "--json",
+    ];
+
+    let mut args = base.to_vec();
+    args.extend(["--server", "1", "--server", "2"]);
+    let out = run(&args);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains(
+            "Failed to get download speed: the download request returned HTTP 404 Not Found\n"
+        ),
+        "{stderr}"
+    );
+    let reports: serde_json::Value = serde_json::from_str(&stdout_of(&out)).expect("a JSON report");
+    let names: Vec<&str> = reports
+        .as_array()
+        .expect("an array of reports")
+        .iter()
+        .map(|r| r["server"]["name"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        names,
+        ["Good"],
+        "only the server that gave a result is reported"
+    );
+
+    let mut args = base.to_vec();
+    args.extend(["--server", "1", "--server", "3"]);
+    let out = run(&args);
+    assert_eq!(out.status.code(), Some(1));
+    let msg = failure(&out);
+    assert!(
+        msg.starts_with(
+            "None of the 2 selected servers gave a result: Refusing (127.0.0.1): the download request returned HTTP 404 Not Found; Dead (127.0.0.1): "
+        ),
+        "{msg}"
+    );
+}
+
 // A backend answering its probe wrongly is down, and the error says what it
 // answered: a wrong status (even with an error page), otherwise the body.
 #[test]

@@ -1,6 +1,7 @@
 //! A speed test server and the measurements performed against it.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
@@ -25,6 +26,15 @@ use crate::{write_debug, write_ui};
 
 /// The stagger between starting concurrent transfer streams.
 const RAMP_UP_DELAY: Duration = Duration::from_millis(200);
+/// The pause before a failed transfer request is replaced, so that a wrong URL
+/// is not asked for as fast as the server can refuse it.
+const RETRY_DELAY: Duration = Duration::from_millis(200);
+/// How much of a refused transfer's error page is read before it is dropped.
+const ERROR_PAGE_LIMIT: u64 = 4 << 10;
+/// How long ago an upload request has to have sent its first byte before what
+/// it sent stands as a measurement without an answer. A connection that is
+/// dropped at once does not get that far.
+const SENDING_PROOF: Duration = Duration::from_millis(250);
 /// The chunk size the upload body is fed to the connection in. hyper takes a
 /// whole chunk whenever its write buffer has room and writes up to sixteen of
 /// them at once, so this is the granularity of the upload's write syscalls, not
@@ -360,6 +370,9 @@ impl Server {
 
     /// Runs the download test, returning the average rate in Mbps and the total
     /// number of bytes received.
+    ///
+    /// A phase in which no request was answered with data is an error, not a
+    /// result of 0 Mbps: the last failure, or that nothing was answered.
     pub async fn download(
         &self,
         client: &HttpClient,
@@ -372,6 +385,7 @@ impl Server {
         let mut counter = BytesCounter::new();
         counter.set_mebi(opts.use_mebi);
         let counter = Arc::new(counter);
+        let outcome = Arc::new(Outcome::default());
 
         let mut url = url_join_path(&self.get_url()?, &self.download_url);
         url.query_pairs_mut()
@@ -380,14 +394,18 @@ impl Server {
         counter.start();
         let spinner = self.start_transfer_spinner("Downloading...  ", opts, &counter);
 
-        let mut tasks: JoinSet<StreamEnd> = JoinSet::new();
-        for _ in 0..opts.requests {
-            tasks.spawn(download_once(
+        let download = || {
+            download_once(
                 out,
                 client.clone(),
                 url.clone(),
                 counter.clone(),
-            ));
+                outcome.clone(),
+            )
+        };
+        let mut tasks: JoinSet<()> = JoinSet::new();
+        for _ in 0..opts.requests {
+            tasks.spawn(download());
             tokio::time::sleep(RAMP_UP_DELAY).await;
         }
 
@@ -410,13 +428,11 @@ impl Server {
                 biased;
                 _ = tokio::time::sleep_until(deadline) => break,
                 Some(res) = tasks.join_next(), if !tasks.is_empty() => {
-                    if matches!(res, Ok(end) if end.replaceable()) {
-                        tasks.spawn(download_once(
-                            out,
-                            client.clone(),
-                            url.clone(),
-                            counter.clone(),
-                        ));
+                    // Every request is replaced. One that failed has paused
+                    // first, so a refusing server is not asked as fast as it
+                    // refuses.
+                    if res.is_ok() {
+                        tasks.spawn(download());
                     }
                 }
             }
@@ -428,19 +444,35 @@ impl Server {
             ticker.stop().await;
         }
 
-        let (mbps, total) = (counter.avg_mbps(), counter.total());
+        // No request answered with data is not a result of 0 Mbps. Without an
+        // error either, they were all still waiting when the test ended.
+        let result = if outcome.succeeded() {
+            Ok((counter.avg_mbps(), counter.total()))
+        } else {
+            Err(outcome.failure().unwrap_or_else(|| {
+                anyhow::anyhow!("no download request was answered before the test ended")
+            }))
+        };
         if let Some(spinner) = spinner {
-            spinner
-                .stop(&format_rate("Download rate", opts.use_bytes, &counter))
-                .await;
+            let line = match result {
+                Ok(_) => format_rate("Download rate", opts.use_bytes, &counter),
+                Err(_) => String::new(),
+            };
+            spinner.stop(&line).await;
         }
 
         tlog.logf(format!("Download took {}", go_duration(t.elapsed())));
-        Ok((mbps, total))
+        result
     }
 
     /// Runs the upload test, returning the average rate in Mbps and the total
     /// number of bytes sent.
+    ///
+    /// A phase in which no request was accepted is an error where the server
+    /// refused one, or where no request without an answer had been sending
+    /// for a while. What was sent is reported otherwise, as on a slow uplink,
+    /// where no payload gets through before the window or the timeout ends
+    /// its request, and with --no-pre-allocate, where the body never ends.
     pub async fn upload(
         &self,
         client: &HttpClient,
@@ -473,20 +505,22 @@ impl Server {
         };
         let counter = Arc::new(counter);
 
-        let url = url_join_path(&self.get_url()?, &self.upload_url);
+        let job = UploadJob {
+            out,
+            client: client.clone(),
+            url: url_join_path(&self.get_url()?, &self.upload_url),
+            payload,
+            counter: counter.clone(),
+            outcome: Arc::new(Outcome::default()),
+            running: (0..opts.requests).map(|_| Mutex::new(None)).collect(),
+        };
 
         counter.start();
         let spinner = self.start_transfer_spinner("Uploading...  ", opts, &counter);
 
-        let mut tasks: JoinSet<StreamEnd> = JoinSet::new();
-        for _ in 0..opts.requests {
-            tasks.spawn(upload_once(
-                out,
-                client.clone(),
-                url.clone(),
-                payload.clone(),
-                counter.clone(),
-            ));
+        let mut tasks: JoinSet<usize> = JoinSet::new();
+        for worker in 0..opts.requests {
+            tasks.spawn(upload_once(job.clone(), worker));
             tokio::time::sleep(RAMP_UP_DELAY).await;
         }
 
@@ -505,14 +539,9 @@ impl Server {
                 biased;
                 _ = tokio::time::sleep_until(deadline) => break,
                 Some(res) = tasks.join_next(), if !tasks.is_empty() => {
-                    if matches!(res, Ok(end) if end.replaceable()) {
-                        tasks.spawn(upload_once(
-                            out,
-                            client.clone(),
-                            url.clone(),
-                            payload.clone(),
-                            counter.clone(),
-                        ));
+                    // every request is replaced, see the download loop
+                    if let Ok(worker) = res {
+                        tasks.spawn(upload_once(job.clone(), worker));
                     }
                 }
             }
@@ -524,15 +553,47 @@ impl Server {
             ticker.stop().await;
         }
 
-        let (mbps, total) = (counter.avg_mbps(), counter.total());
+        // The requests the window cut off before they had an answer. The Go
+        // client asks each of them, as it ends, whether it had been sending.
+        for running in job.running.iter() {
+            if let Some(sent) = running.lock().unwrap().as_ref() {
+                if !sent.settled() && sent.sending(false) {
+                    job.outcome.carry();
+                }
+            }
+        }
+
+        // No accepted request is a failure when the server refused one: that
+        // is the only answer it gave. Without any answer the upload can still
+        // be a measurement, as long as some request had been sending for a
+        // while.
+        //
+        // A server that takes the payload and never answers can look like a
+        // slow uplink from here, where the buffers on the way hold the
+        // payload. It is told apart only where the payload was handed over at
+        // once.
+        let outcome = &job.outcome;
+        let result = if outcome.succeeded() {
+            Ok((counter.avg_mbps(), counter.total()))
+        } else if let Some(e) = outcome.refusal() {
+            Err(e)
+        } else if !outcome.carried() {
+            Err(outcome.failure().unwrap_or_else(|| {
+                anyhow::anyhow!("no upload request was answered before the test ended")
+            }))
+        } else {
+            Ok((counter.avg_mbps(), counter.total()))
+        };
         if let Some(spinner) = spinner {
-            spinner
-                .stop(&format_rate("Upload rate", opts.use_bytes, &counter))
-                .await;
+            let line = match result {
+                Ok(_) => format_rate("Upload rate", opts.use_bytes, &counter),
+                Err(_) => String::new(),
+            };
+            spinner.stop(&line).await;
         }
 
         tlog.logf(format!("Upload took {}", go_duration(t.elapsed())));
-        Ok((mbps, total))
+        result
     }
 
     /// Emits one NDJSON progress event a second while a transfer runs.
@@ -709,108 +770,253 @@ impl ProgressTicker {
     }
 }
 
-/// Why a transfer stream ended, which decides whether it is replaced.
-///
-/// A stream that carried data and then broke is replaced, so the phase keeps
-/// the link busy for the whole window; one whose request never got off the
-/// ground is not, because retrying it as fast as it fails would spin. This
-/// mirrors the Go client, which respawns after a body error but declines to
-/// after a failed request.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum StreamEnd {
-    Completed,
-    TransferFailed,
-    RequestFailed,
+/// What the requests of one transfer phase came to. It is kept outside them,
+/// because the phase aborts the requests still running when its window
+/// closes, and those report nothing then.
+#[derive(Default)]
+struct Outcome {
+    /// Whether a request was answered with data, or an upload accepted.
+    succeeded: AtomicBool,
+    /// Whether an upload request without an answer had been sending.
+    carried: AtomicBool,
+    /// The last refusal of an upload.
+    refused_with: Mutex<Option<anyhow::Error>>,
+    /// The last other failure.
+    failed_with: Mutex<Option<anyhow::Error>>,
 }
 
-impl StreamEnd {
-    fn replaceable(self) -> bool {
-        !matches!(self, StreamEnd::RequestFailed)
+impl Outcome {
+    fn succeed(&self) {
+        self.succeeded.store(true, Ordering::SeqCst);
+    }
+
+    fn succeeded(&self) -> bool {
+        self.succeeded.load(Ordering::SeqCst)
+    }
+
+    fn carry(&self) {
+        self.carried.store(true, Ordering::SeqCst);
+    }
+
+    fn carried(&self) -> bool {
+        self.carried.load(Ordering::SeqCst)
+    }
+
+    fn refuse(&self, e: anyhow::Error) {
+        *self.refused_with.lock().unwrap() = Some(e);
+    }
+
+    fn fail(&self, e: anyhow::Error) {
+        *self.failed_with.lock().unwrap() = Some(e);
+    }
+
+    fn refusal(&self) -> Option<anyhow::Error> {
+        self.refused_with.lock().unwrap().take()
+    }
+
+    fn failure(&self) -> Option<anyhow::Error> {
+        self.failed_with.lock().unwrap().take()
     }
 }
 
-/// Downloads once, counting every byte received.
+/// A transfer request that `--timeout` ended, which the Go client reports as
+/// its client timeout.
+#[derive(Debug)]
+struct TimedOut(Duration);
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "request timed out after {:?}", self.0)
+    }
+}
+
+impl std::error::Error for TimedOut {}
+
+/// Downloads once, counting every byte received. A request that brings no
+/// test data is the phase's last failure, and it pauses before the phase
+/// replaces it.
 async fn download_once(
     out: Output,
     client: HttpClient,
     url: Url,
     counter: Arc<BytesCounter>,
-) -> StreamEnd {
-    let deadline = stream_deadline(&client);
-    let resp = match send_request(
-        out,
-        &client,
-        deadline,
-        Method::GET,
-        &url,
-        RequestBody::Empty,
-    )
-    .await
-    {
-        Ok(resp) => resp,
-        Err(end) => return end,
-    };
+    outcome: Arc<Outcome>,
+) {
+    if let Err(e) = fetch(out, &client, &url, &counter, &outcome).await {
+        write_debug!(
+            out,
+            "Download request failed: {}\n",
+            crate::output::error_text(&e)
+        );
+        outcome.fail(e);
+        tokio::time::sleep(RETRY_DELAY).await;
+    }
+}
 
+/// Makes one download request. An error means it brought no test data: the
+/// request failed, or its answer was not a success or had no body.
+async fn fetch(
+    out: Output,
+    client: &HttpClient,
+    url: &Url,
+    counter: &BytesCounter,
+    outcome: &Outcome,
+) -> anyhow::Result<()> {
+    let deadline = stream_deadline(client);
+    let resp = send_request(client, deadline, Method::GET, url, RequestBody::Empty).await?;
+    // an error page is not test data, so it is not counted
+    let resp = refusal("download", resp, deadline).await?;
+
+    let mut received = 0u64;
     let read = async {
         let mut body = resp.into_body();
         while let Some(frame) = body.frame().await {
-            match frame {
-                Ok(f) => {
-                    if let Some(data) = f.data_ref() {
-                        counter.add(data.len() as u64);
-                    }
-                }
-                Err(e) => {
-                    write_debug!(out, "Failed when reading HTTP response: {e}\n");
-                    return StreamEnd::TransferFailed;
+            if let Some(data) = frame?.data_ref() {
+                if !data.is_empty() {
+                    // Noted with the first data and not at the end of the
+                    // body, because the phase aborts the requests still
+                    // reading when its window closes.
+                    outcome.succeed();
+                    received += data.len() as u64;
+                    counter.add(data.len() as u64);
                 }
             }
         }
-        StreamEnd::Completed
+        Ok::<_, anyhow::Error>(())
     };
+    let read = within(deadline, read).await;
 
-    // A timeout here cut short a body that was arriving, and the stream is
-    // replaced, as the Go client respawns after its client timeout kills a
-    // body read.
-    within(deadline, read)
-        .await
-        .unwrap_or(StreamEnd::TransferFailed)
+    if received == 0 {
+        // success without a single byte is not test data either
+        return Err(match read {
+            Some(Ok(())) => anyhow::anyhow!("the download request returned no data"),
+            Some(Err(e)) => e,
+            None => TimedOut(client.timeout()).into(),
+        });
+    }
+    // A body that was cut short counts all the same, whoever cut it: the
+    // timeout or the server. What arrived did cross the link, and on a slow
+    // link no request gets its whole body.
+    if let Some(Err(e)) = read {
+        write_debug!(
+            out,
+            "Failed when reading HTTP response: {}\n",
+            crate::output::error_text(&e)
+        );
+    }
+    Ok(())
 }
 
-/// Uploads once. The body counts itself as hyper takes it; see `UploadBody`.
-async fn upload_once(
+/// What every upload request of a phase shares.
+#[derive(Clone)]
+struct UploadJob {
     out: Output,
     client: HttpClient,
     url: Url,
     payload: Option<Bytes>,
     counter: Arc<BytesCounter>,
-) -> StreamEnd {
-    let deadline = stream_deadline(&client);
-    let body = RequestBody::Stream(BodyExt::boxed(upload_body::UploadBody::new(
-        payload, counter,
+    outcome: Arc<Outcome>,
+    /// What the request of each worker has sent, so that the phase can still
+    /// ask after aborting them.
+    running: Arc<[Mutex<Option<Arc<SentBytes>>>]>,
+}
+
+/// Uploads once for `worker`, and returns it for its replacement. The body
+/// counts itself as hyper takes it, see `UploadBody`.
+async fn upload_once(job: UploadJob, worker: usize) -> usize {
+    let out = job.out;
+    let size = job.payload.as_ref().map_or(0, |p| p.len() as u64);
+    let sent = Arc::new(SentBytes::new(job.counter.clone(), size));
+    *job.running[worker].lock().unwrap() = Some(sent.clone());
+
+    let deadline = stream_deadline(&job.client);
+    let body = RequestBody::Stream(BodyExt::boxed(UploadBody::new(
+        job.payload.clone(),
+        sent.clone(),
     )));
-    let resp = match send_request(out, &client, deadline, Method::POST, &url, body).await {
-        Ok(resp) => resp,
-        Err(end) => return end,
-    };
+    let result = send_upload(&job.client, deadline, &job.url, body).await;
 
-    // Discard the response frame by frame so the connection can be reused.
-    // Collecting it instead retained whatever the server chose to send, per
-    // stream, for the whole test -- the one body read here with no cap.
-    let read = async {
-        let mut body = resp.into_body();
-        while let Some(frame) = body.frame().await {
-            if let Err(e) = frame {
-                write_debug!(out, "Failed when reading HTTP response: {e}\n");
-                return StreamEnd::TransferFailed;
+    // A request that was not accepted has still carried data when it had
+    // been sending for a while, however it ended: at the timeout or on a
+    // dropped connection. A body that never ends can also be cut by the
+    // server, with the status a server sends once it has read as much as it
+    // takes. Any other error status is a refusal, however long the request
+    // took to get it.
+    let timed_out = matches!(&result, Err(e) if e.is::<TimedOut>());
+    let cut = job.payload.is_none()
+        && matches!(&result, Ok(resp) if resp.status() == StatusCode::PAYLOAD_TOO_LARGE)
+        && sent.started();
+    let streamed = cut || (result.is_err() && sent.sending(timed_out));
+    sent.settle();
+    if streamed {
+        job.outcome.carry();
+    }
+
+    let failure = match result {
+        Ok(resp) => match refusal("upload", resp, deadline).await {
+            Ok(resp) => {
+                // A request is accepted once the server answers it with
+                // success: it has the payload then, whatever becomes of the
+                // rest of its answer.
+                job.outcome.succeed();
+                // Discarded frame by frame so the connection can be reused.
+                // Collecting it instead retained whatever the server chose to
+                // send, per stream, for the whole test.
+                let read = async {
+                    let mut body = resp.into_body();
+                    while let Some(frame) = body.frame().await {
+                        frame?;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                };
+                if let Some(Err(e)) = within(deadline, read).await {
+                    write_debug!(
+                        out,
+                        "Failed when reading HTTP response: {}\n",
+                        crate::output::error_text(&e)
+                    );
+                }
+                None
             }
-        }
-        StreamEnd::Completed
+            Err(e) => Some((e, true)),
+        },
+        Err(e) => Some((e, false)),
     };
 
-    within(deadline, read)
-        .await
-        .unwrap_or(StreamEnd::TransferFailed)
+    // The timeout cuts a request off while it is sending on a slow uplink,
+    // and with --no-pre-allocate where the body never ends. Such a request
+    // has not failed, and the next one follows it at once. Any other error
+    // is a failure.
+    if let Some((e, answered)) = failure {
+        if !(streamed && timed_out) {
+            write_debug!(
+                out,
+                "Upload request failed: {}\n",
+                crate::output::error_text(&e)
+            );
+            if streamed {
+                // what was sent before the request was cut stays counted
+                job.outcome.fail(e);
+            } else if answered {
+                // what a refused request sent stays counted as well: it did
+                // cross the link
+                job.outcome.refuse(e);
+            } else if timed_out {
+                // The timeout ended a request that had handed its payload
+                // over at once, or that sent nothing. What it sent may still
+                // be on its way, so it stays counted.
+                job.outcome.fail(e);
+            } else {
+                // A connection that is dropped at once took in no more than
+                // the buffers on the way hold. Dropped requests are replaced
+                // several times a second, and that would add up.
+                job.outcome.fail(e);
+                sent.discount();
+            }
+            tokio::time::sleep(RETRY_DELAY).await;
+        }
+    }
+    worker
 }
 
 /// When `--timeout` runs out for a transfer stream starting now, or `None` when
@@ -833,30 +1039,69 @@ async fn within<T>(
     }
 }
 
-/// Sends a transfer stream's request and waits for the response head.
-///
-/// A request that fails, or that the deadline cuts short before the response
-/// head arrives, ends the stream as `RequestFailed`, and it is not replaced.
-/// For an upload that span normally covers sending the whole body. The Go
-/// client draws the line in the same place: its client timeout firing inside
-/// `Do` is a request error it does not respawn after.
+/// Sends a download request and waits for the response head. It follows
+/// redirects, as every request but the upload does.
 async fn send_request(
-    out: Output,
     client: &HttpClient,
     deadline: Option<tokio::time::Instant>,
     method: Method,
     url: &Url,
     body: RequestBody,
-) -> Result<Response<Incoming>, StreamEnd> {
-    match within(deadline, client.send_streaming(method, url, body)).await {
-        Some(Ok(resp)) => Ok(resp),
-        Some(Err(e)) => {
-            write_debug!(out, "Failed when making HTTP request: {e}\n");
-            Err(StreamEnd::RequestFailed)
-        }
-        None => Err(StreamEnd::RequestFailed),
-    }
+) -> anyhow::Result<Response<Incoming>> {
+    within(deadline, client.send_streaming(method, url, body))
+        .await
+        .unwrap_or_else(|| Err(TimedOut(client.timeout()).into()))
 }
+
+/// Sends an upload request and waits for the response head, which for an
+/// upload normally covers sending the whole body. It follows no redirect: a
+/// 301, 302 or 303 would turn it into a GET without the payload, whose answer
+/// would count as an accepted upload. A redirect is its answer.
+async fn send_upload(
+    client: &HttpClient,
+    deadline: Option<tokio::time::Instant>,
+    url: &Url,
+    body: RequestBody,
+) -> anyhow::Result<Response<Incoming>> {
+    within(
+        deadline,
+        client.send_streaming_once(Method::POST, url, body),
+    )
+    .await
+    .unwrap_or_else(|| Err(TimedOut(client.timeout()).into()))
+}
+
+/// The answer to a transfer request if it is a success, which is any 2xx
+/// status. Anything else comes with an error page or nothing, not with test
+/// data, and that includes a redirect the upload does not follow.
+///
+/// A short error page is read to its end, so that the retry can use the
+/// connection again and does not open a new one each time. A page that does
+/// not say how long it is is left alone: reading it could wait for a server
+/// that never ends it.
+async fn refusal(
+    phase: &str,
+    resp: Response<Incoming>,
+    deadline: Option<tokio::time::Instant>,
+) -> anyhow::Result<Response<Incoming>> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    let short = http_body::Body::size_hint(resp.body())
+        .exact()
+        .is_some_and(|n| n > 0 && n <= ERROR_PAGE_LIMIT);
+    if short {
+        let _ = within(deadline, resp.into_body().collect()).await;
+    }
+    let code = status.as_u16();
+    Err(match go_status_text(status) {
+        Some(text) => anyhow::anyhow!("the {phase} request returned HTTP {code} {text}"),
+        None => anyhow::anyhow!("the {phase} request returned HTTP {code}"),
+    })
+}
+
+use upload_body::{SentBytes, UploadBody};
 
 /// The upload request body, in a module of its own so that its fields are
 /// private: `UploadBody::new` is the only way to build one, so every upload
@@ -866,11 +1111,102 @@ mod upload_body {
     use std::sync::Arc;
     use std::task::{Context, Poll};
 
+    use std::sync::Mutex;
+    use std::time::Instant;
+
     use bytes::Bytes;
     use http_body::{Body, Frame, SizeHint};
 
-    use super::UPLOAD_CHUNK;
+    use super::{SENDING_PROOF, UPLOAD_CHUNK};
     use crate::defs::bytes_counter::{random_data, BytesCounter};
+
+    /// What one upload request has sent, counted into the phase total as
+    /// hyper takes it, with the time of its first byte and of the last byte
+    /// of its payload. hyper may still poll the body after the request has
+    /// failed, so everything is locked.
+    pub(in crate::defs::server) struct SentBytes {
+        total: Arc<BytesCounter>,
+        /// The length of the payload, zero for a body that never ends.
+        size: u64,
+        state: Mutex<SentState>,
+    }
+
+    #[derive(Default)]
+    struct SentState {
+        n: u64,
+        first: Option<Instant>,
+        whole: Option<Instant>,
+        /// Discounted, so whatever follows is not counted either.
+        gone: bool,
+        /// The request has its answer or its error, and was judged then.
+        settled: bool,
+    }
+
+    impl SentBytes {
+        pub(in crate::defs::server) fn new(total: Arc<BytesCounter>, size: u64) -> Self {
+            Self {
+                total,
+                size,
+                state: Mutex::new(SentState::default()),
+            }
+        }
+
+        fn add(&self, n: u64) {
+            let mut state = self.state.lock().unwrap();
+            if state.gone {
+                return;
+            }
+            let now = Instant::now();
+            state.first.get_or_insert(now);
+            state.n += n;
+            if self.size > 0 && state.n >= self.size && state.whole.is_none() {
+                state.whole = Some(now);
+            }
+            self.total.add(n);
+        }
+
+        /// Whether the request has sent anything.
+        pub(in crate::defs::server) fn started(&self) -> bool {
+            self.state.lock().unwrap().first.is_some()
+        }
+
+        /// Whether the request has been sending: for `SENDING_PROOF` since
+        /// its first byte, or for any time at all when it is known to have
+        /// lasted, as one does that the timeout cut off. A payload that was
+        /// handed over whole within `SENDING_PROOF` is not being sent any
+        /// more. The buffers on the way took it in, or the server did, and
+        /// the request has only waited for its answer since.
+        pub(in crate::defs::server) fn sending(&self, lasted: bool) -> bool {
+            let state = self.state.lock().unwrap();
+            let Some(first) = state.first else {
+                return false;
+            };
+            if !lasted && first.elapsed() < SENDING_PROOF {
+                return false;
+            }
+            state
+                .whole
+                .is_none_or(|whole| whole.duration_since(first) >= SENDING_PROOF)
+        }
+
+        /// Takes what the request has sent back out of the phase total, and
+        /// keeps out what it may still send.
+        pub(in crate::defs::server) fn discount(&self) {
+            let mut state = self.state.lock().unwrap();
+            state.gone = true;
+            self.total.discount(state.n);
+            state.n = 0;
+        }
+
+        /// Notes that the request has its answer or its error.
+        pub(in crate::defs::server) fn settle(&self) {
+            self.state.lock().unwrap().settled = true;
+        }
+
+        pub(in crate::defs::server) fn settled(&self) -> bool {
+            self.state.lock().unwrap().settled
+        }
+    }
 
     /// The request body for the upload test.
     ///
@@ -889,12 +1225,12 @@ mod upload_body {
         /// The block sent over and over when there is no pre-allocated payload,
         /// and empty when there is one.
         filler: Bytes,
-        /// The phase's upload total.
-        counter: Arc<BytesCounter>,
+        /// What this request has sent, counted into the phase's total.
+        sent: Arc<SentBytes>,
     }
 
     impl UploadBody {
-        pub(super) fn new(payload: Option<Bytes>, counter: Arc<BytesCounter>) -> Self {
+        pub(in crate::defs::server) fn new(payload: Option<Bytes>, sent: Arc<SentBytes>) -> Self {
             // Only the endless stream ever sends the filler.
             let filler = match payload {
                 Some(_) => Bytes::new(),
@@ -904,7 +1240,7 @@ mod upload_body {
                 payload,
                 pos: 0,
                 filler,
-                counter,
+                sent,
             }
         }
     }
@@ -950,7 +1286,7 @@ mod upload_body {
                 None => this.filler.clone(),
             };
 
-            this.counter.add(chunk.len() as u64);
+            this.sent.add(chunk.len() as u64);
             Poll::Ready(Some(Ok(Frame::data(chunk))))
         }
     }
@@ -963,14 +1299,13 @@ mod upload_body {
         /// body that has one must not generate it.
         #[test]
         fn only_a_body_without_a_payload_generates_filler() {
-            let counter = Arc::new(BytesCounter::new());
-            let with_payload =
-                UploadBody::new(Some(Bytes::from_static(b"payload")), counter.clone());
+            let sent = Arc::new(SentBytes::new(Arc::new(BytesCounter::new()), 7));
+            let with_payload = UploadBody::new(Some(Bytes::from_static(b"payload")), sent.clone());
             assert!(
                 with_payload.filler.is_empty(),
                 "filler was generated for a pre-allocated payload"
             );
-            assert_eq!(UploadBody::new(None, counter).filler.len(), UPLOAD_CHUNK);
+            assert_eq!(UploadBody::new(None, sent).filler.len(), UPLOAD_CHUNK);
         }
     }
 }
@@ -1093,25 +1428,40 @@ mod transfer_tests {
         let client = client_with_timeout(Duration::ZERO);
 
         let counter = Arc::new(BytesCounter::new());
-        let end = download_once(
+        let outcome = Arc::new(Outcome::default());
+        download_once(
             Output::default(),
             client.clone(),
             url.clone(),
             counter.clone(),
+            outcome.clone(),
         )
         .await;
         assert!(
-            matches!(end, StreamEnd::Completed),
+            outcome.succeeded() && outcome.failure().is_none(),
             "the download stream was cut short"
         );
         assert_eq!(counter.total(), 4, "the whole response must be counted");
 
-        let payload = Some(Bytes::from_static(&[0; 1024]));
-        let end = upload_once(Output::default(), client, url, payload, counter).await;
+        let job = upload_job(client, url, Some(Bytes::from_static(&[0; 1024])));
+        upload_once(job.clone(), 0).await;
         assert!(
-            matches!(end, StreamEnd::Completed),
+            job.outcome.succeeded() && job.outcome.failure().is_none(),
             "the upload stream was cut short"
         );
+    }
+
+    /// One worker's upload, for calling `upload_once` on its own.
+    fn upload_job(client: HttpClient, url: Url, payload: Option<Bytes>) -> UploadJob {
+        UploadJob {
+            out: Output::default(),
+            client,
+            url,
+            payload,
+            counter: Arc::new(BytesCounter::new()),
+            outcome: Arc::new(Outcome::default()),
+            running: std::iter::once(Mutex::new(None)).collect(),
+        }
     }
 
     fn client_with_timeout(timeout: Duration) -> HttpClient {
@@ -1177,67 +1527,94 @@ mod transfer_tests {
 
     /// A phase must run for its whole window even when every stream dies at
     /// once. It used to end when the pool drained, so a link that broke every
-    /// connection finished in milliseconds and divided its bytes by that.
+    /// connection finished in milliseconds and divided its bytes by that. With
+    /// nothing transferred it then fails, as in the Go client, rather than
+    /// reporting 0 Mbps.
     #[tokio::test]
-    async fn a_download_phase_lasts_its_full_duration_even_if_every_stream_fails() {
+    async fn a_download_phase_lasts_its_full_duration_and_fails_if_every_stream_fails() {
         let addr = hostile_server().await;
         let server = server_at(addr);
         let window = Duration::from_secs(2);
 
         let started = Instant::now();
-        let (mbps, total) = server
+        let result = server
             .download(&client(), &TelemetryLog::new(), &opts(window))
-            .await
-            .expect("a failing link is still a completed measurement");
+            .await;
         let elapsed = started.elapsed();
 
         assert!(
             elapsed >= window,
             "phase ended after {elapsed:?}, before its {window:?} window"
         );
-        assert_eq!(
-            total, 0,
-            "nothing was transferred, so nothing may be counted"
+        assert!(
+            result.is_err(),
+            "a link that carried nothing gave {result:?}"
         );
-        assert_eq!(mbps, 0.0, "no bytes over a full window is zero, not a rate");
     }
 
-    /// The same for upload, which has its own copy of the loop.
+    /// The same for upload, which has its own copy of the loop. A request
+    /// that is dropped at once is not counted either.
     #[tokio::test]
-    async fn an_upload_phase_lasts_its_full_duration_even_if_every_stream_fails() {
+    async fn an_upload_phase_lasts_its_full_duration_and_fails_if_every_stream_fails() {
         let addr = hostile_server().await;
         let server = server_at(addr);
         let window = Duration::from_secs(2);
 
         let started = Instant::now();
-        server
+        let result = server
             .upload(&client(), &TelemetryLog::new(), &opts(window))
-            .await
-            .expect("a failing link is still a completed measurement");
+            .await;
 
         assert!(
             started.elapsed() >= window,
             "phase ended after {:?}, before its {window:?} window",
             started.elapsed()
         );
+        assert!(
+            result.is_err(),
+            "a link that carried nothing gave {result:?}"
+        );
     }
 
-    /// Reads everything sent to it and never answers, so an upload stream
-    /// finishes sending and then sits idle. Returns the address and a receiver
-    /// for the bytes read, sent once the client closes the connection.
-    async fn silent_server() -> (
+    /// Takes one upload whole, answers it and closes, and refuses every
+    /// connection after it. Returns the address and a receiver for the bytes
+    /// read.
+    async fn one_upload_server() -> (
         std::net::SocketAddr,
         tokio::sync::oneshot::Receiver<Vec<u8>>,
     ) {
-        use tokio::io::AsyncReadExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (report, arrived) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
+            drop(listener);
             let mut arrived = Vec::new();
-            let _ = stream.read_to_end(&mut arrived).await;
+            let mut buf = [0u8; 8192];
+            let complete = |arrived: &[u8]| {
+                let head = arrived.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+                let length: usize = String::from_utf8_lossy(&arrived[..head])
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().to_string())
+                    })?
+                    .parse()
+                    .ok()?;
+                (arrived.len() >= head + length).then_some(())
+            };
+            while complete(&arrived).is_none() {
+                match stream.read(&mut buf).await {
+                    Ok(n) if n > 0 => arrived.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
             let _ = report.send(arrived);
         });
         (addr, arrived)
@@ -1245,10 +1622,11 @@ mod transfer_tests {
 
     /// The upload total is the request body, each byte counted once, as the Go
     /// client's TeeReader counts it. Counting on the socket also took in the
-    /// request head.
+    /// request head. The requests that follow find the connection refused and
+    /// send nothing.
     #[tokio::test]
     async fn the_upload_total_is_the_request_body_and_nothing_else() {
-        let (addr, arrived) = silent_server().await;
+        let (addr, arrived) = one_upload_server().await;
         let mut opts = opts(Duration::from_secs(1));
         opts.requests = 1;
         // KiB: several frames and a short last one, so a frame counted twice
@@ -1258,10 +1636,10 @@ mod transfer_tests {
         let (_, counted) = server_at(addr)
             .upload(&client(), &TelemetryLog::new(), &opts)
             .await
-            .expect("an unanswered upload is still a completed measurement");
+            .expect("an accepted upload is a measurement");
         let arrived = tokio::time::timeout(Duration::from_secs(10), arrived)
             .await
-            .expect("the client closed its connection")
+            .expect("the server took the upload")
             .unwrap();
 
         let head = arrived
@@ -1321,73 +1699,96 @@ mod transfer_tests {
         addr
     }
 
-    /// A stream whose timeout runs out before its response head arrives
-    /// failed as a request, as it does in the Go client, where the timeout
-    /// fires inside `Do`; for an upload that is while the body is being sent
-    /// or its answer awaited.
+    /// A request whose timeout runs out before its response head arrives
+    /// failed, as it does in the Go client, where the timeout fires inside
+    /// `Do`. An upload that handed its payload over at once was not sending
+    /// either, so it carried nothing.
     #[tokio::test]
     async fn a_timeout_before_the_response_head_fails_the_request() {
         let (addr, _) = unanswering_server().await;
         let url = Url::parse(&format!("http://{addr}/")).unwrap();
         let client = client_with_timeout(Duration::from_millis(200));
-        let counter = Arc::new(BytesCounter::new());
 
-        let end = download_once(
+        let outcome = Arc::new(Outcome::default());
+        download_once(
             Output::default(),
             client.clone(),
             url.clone(),
-            counter.clone(),
+            Arc::new(BytesCounter::new()),
+            outcome.clone(),
         )
         .await;
-        assert_eq!(end, StreamEnd::RequestFailed, "download");
-        let payload = Some(Bytes::from_static(&[0; 1024]));
-        let end = upload_once(Output::default(), client, url, payload, counter).await;
-        assert_eq!(end, StreamEnd::RequestFailed, "upload");
+        assert!(!outcome.succeeded(), "download");
+        assert!(
+            outcome.failure().is_some_and(|e| e.is::<TimedOut>()),
+            "download"
+        );
+
+        let job = upload_job(client, url, Some(Bytes::from_static(&[0; 1024])));
+        upload_once(job.clone(), 0).await;
+        let outcome = &job.outcome;
+        assert!(!outcome.succeeded() && !outcome.carried(), "upload");
+        assert!(
+            outcome.failure().is_some_and(|e| e.is::<TimedOut>()),
+            "upload"
+        );
     }
 
-    /// A timeout while the response body is read cut short a transfer under
-    /// way, and that stream is still replaced, as in the Go client.
+    /// A download whose timeout runs out before any of its body arrived
+    /// brought no data, so it failed. An upload is accepted with its answer,
+    /// whatever becomes of the body of that answer.
     #[tokio::test]
-    async fn a_timeout_while_reading_the_response_body_fails_the_transfer() {
+    async fn a_timeout_before_any_data_fails_a_download_but_not_an_accepted_upload() {
         let addr = stalling_server().await;
         let url = Url::parse(&format!("http://{addr}/")).unwrap();
         let client = client_with_timeout(Duration::from_millis(200));
-        let counter = Arc::new(BytesCounter::new());
 
-        let end = download_once(
+        let outcome = Arc::new(Outcome::default());
+        download_once(
             Output::default(),
             client.clone(),
             url.clone(),
-            counter.clone(),
+            Arc::new(BytesCounter::new()),
+            outcome.clone(),
         )
         .await;
-        assert_eq!(end, StreamEnd::TransferFailed, "download");
-        let payload = Some(Bytes::from_static(&[0; 1024]));
-        let end = upload_once(Output::default(), client, url, payload, counter).await;
-        assert_eq!(end, StreamEnd::TransferFailed, "upload");
+        assert!(!outcome.succeeded(), "download");
+        assert!(
+            outcome.failure().is_some_and(|e| e.is::<TimedOut>()),
+            "download"
+        );
+
+        let job = upload_job(client, url, Some(Bytes::from_static(&[0; 1024])));
+        upload_once(job.clone(), 0).await;
+        assert!(job.outcome.succeeded(), "upload");
+        assert!(job.outcome.failure().is_none(), "upload");
     }
 
-    /// An upload the server never answers is not started again each time the
-    /// timeout runs out: one stream, one connection, for the whole window.
+    /// An upload the server never answers fails with its timeout, and each
+    /// one is replaced after a pause, as in the Go client: not as fast as the
+    /// timeout runs out.
     #[tokio::test]
-    async fn an_upload_that_times_out_unanswered_is_not_replaced() {
+    async fn an_upload_that_times_out_unanswered_fails_and_is_replaced_after_a_pause() {
         let (addr, accepted) = unanswering_server().await;
         let mut opts = opts(Duration::from_secs(1));
         opts.requests = 1;
 
-        server_at(addr)
+        let result = server_at(addr)
             .upload(
                 &client_with_timeout(Duration::from_millis(200)),
                 &TelemetryLog::new(),
                 &opts,
             )
-            .await
-            .expect("an unanswered upload is still a completed measurement");
+            .await;
 
-        assert_eq!(
-            accepted.load(Ordering::SeqCst),
-            1,
-            "the upload was started again after its timeout"
+        let err = result.expect_err("an upload nothing answered is no measurement");
+        assert!(err.is::<TimedOut>(), "{err:#}");
+        // 200 ms of ramp-up and a 1 s window: a timeout and a pause each time
+        // make three requests, and without the pause there would be six.
+        let accepted = accepted.load(Ordering::SeqCst);
+        assert!(
+            (2..=4).contains(&accepted),
+            "{accepted} requests, want the upload replaced after each timeout and pause"
         );
     }
 
@@ -1490,7 +1891,10 @@ mod transfer_tests {
                 counter.set_wire(meter.clone());
             }
             let counter = Arc::new(counter);
-            let body = BodyExt::boxed(upload_body::UploadBody::new(None, counter.clone()));
+            let body = BodyExt::boxed(UploadBody::new(
+                None,
+                Arc::new(SentBytes::new(counter.clone(), 0)),
+            ));
             let request = http::Request::post("http://stalled.invalid/")
                 .body(body)
                 .unwrap();
@@ -1569,6 +1973,279 @@ mod transfer_tests {
         assert!(
             total <= written,
             "the phase counted {total} bytes, more than the {written} its connections wrote"
+        );
+    }
+
+    /// What a scripted server does with a request once it has read its head.
+    enum Script {
+        /// Read the body the head announces, then write this answer and close.
+        Answer(&'static [u8]),
+        /// Read this many bytes of whatever body comes, then write the answer
+        /// and close.
+        AnswerAfter(usize, &'static [u8]),
+        /// Read the body the head announces and never answer.
+        Hang,
+        /// Read slowly, a block at a time, and never answer.
+        ReadSlowly,
+    }
+
+    /// Serves every connection by `script`. Returns the address, the number
+    /// of requests and the number of body bytes read.
+    async fn scripted_server(
+        script: Script,
+    ) -> (std::net::SocketAddr, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let body_bytes = Arc::new(AtomicUsize::new(0));
+        let script = Arc::new(script);
+        let (counted, read) = (requests.clone(), body_bytes.clone());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (counted, read, script) = (counted.clone(), read.clone(), script.clone());
+                tokio::spawn(async move {
+                    let mut seen = Vec::new();
+                    let mut buf = [0u8; 16384];
+                    let head = loop {
+                        if let Some(at) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break at + 4;
+                        }
+                        match stream.read(&mut buf).await {
+                            Ok(n) if n > 0 => seen.extend_from_slice(&buf[..n]),
+                            _ => return,
+                        }
+                    };
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    let announced: usize = String::from_utf8_lossy(&seen[..head])
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().to_string())
+                        })
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    let mut body = seen.len() - head;
+                    read.fetch_add(body, Ordering::SeqCst);
+                    let (wanted, answer) = match *script {
+                        Script::Answer(answer) => (announced, Some(answer)),
+                        Script::AnswerAfter(n, answer) => (n, Some(answer)),
+                        Script::Hang => (announced, None),
+                        Script::ReadSlowly => (usize::MAX, None),
+                    };
+                    while body < wanted {
+                        if matches!(*script, Script::ReadSlowly) {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        match stream.read(&mut buf).await {
+                            Ok(n) if n > 0 => {
+                                body += n;
+                                read.fetch_add(n, Ordering::SeqCst);
+                            }
+                            _ => return,
+                        }
+                    }
+                    match answer {
+                        Some(answer) => {
+                            let _ = stream.write_all(answer).await;
+                            // A server closes its side and reads on for a
+                            // while. Closing at once with a body still coming
+                            // in resets the connection, and on Windows the
+                            // reset takes the answer with it before the
+                            // client has read it.
+                            let _ = stream.shutdown().await;
+                            let rest = async {
+                                while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}
+                            };
+                            let _ = tokio::time::timeout(Duration::from_millis(500), rest).await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                });
+            }
+        });
+        (addr, requests, body_bytes)
+    }
+
+    /// An error page is not test data. The download fails with the status,
+    /// and a refused request is asked again only after a pause.
+    #[tokio::test]
+    async fn a_download_answered_with_an_error_status_fails_with_it() {
+        let (addr, requests, _) = scripted_server(Script::Answer(
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
+        ))
+        .await;
+        let mut opts = opts(Duration::from_secs(1));
+        opts.requests = 1;
+
+        let err = server_at(addr)
+            .download(&client(), &TelemetryLog::new(), &opts)
+            .await
+            .expect_err("error pages are no measurement");
+
+        assert_eq!(
+            err.to_string(),
+            "the download request returned HTTP 404 Not Found"
+        );
+        // 1.2 s of requests with a 200 ms pause after each
+        let requests = requests.load(Ordering::SeqCst);
+        assert!(
+            requests <= 8,
+            "{requests} requests, want a pause after each refusal"
+        );
+    }
+
+    /// A success without a single byte of body is no test data either.
+    #[tokio::test]
+    async fn a_download_answered_without_data_fails() {
+        let (addr, _, _) = scripted_server(Script::Answer(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ))
+        .await;
+        let mut opts = opts(Duration::from_secs(1));
+        opts.requests = 1;
+
+        let err = server_at(addr)
+            .download(&client(), &TelemetryLog::new(), &opts)
+            .await
+            .expect_err("empty answers are no measurement");
+
+        assert_eq!(err.to_string(), "the download request returned no data");
+    }
+
+    /// An upload the server refuses fails with the refusal, even though its
+    /// payload crossed the link.
+    #[tokio::test]
+    async fn an_upload_answered_with_an_error_status_fails_with_it() {
+        let (addr, _, read) = scripted_server(Script::Answer(
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ))
+        .await;
+        let mut opts = opts(Duration::from_secs(1));
+        opts.requests = 1;
+
+        let err = server_at(addr)
+            .upload(&client(), &TelemetryLog::new(), &opts)
+            .await
+            .expect_err("a refused upload is no measurement");
+
+        assert_eq!(
+            err.to_string(),
+            "the upload request returned HTTP 500 Internal Server Error"
+        );
+        assert!(read.load(Ordering::SeqCst) > 0, "the payload never arrived");
+    }
+
+    /// An upload does not follow a redirect. A 301, 302 or 303 would make it
+    /// a GET without the payload, whose answer would count as an accepted
+    /// upload, and a 307 or 308 cannot send the stream again. The redirect is
+    /// its answer, and nothing reaches the place it names.
+    #[tokio::test]
+    async fn an_upload_does_not_follow_a_redirect() {
+        let (target, target_requests, _) = scripted_server(Script::Answer(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ))
+        .await;
+        for (status, text) in [
+            (301, "Moved Permanently"),
+            (302, "Found"),
+            (303, "See Other"),
+            (307, "Temporary Redirect"),
+            (308, "Permanent Redirect"),
+        ] {
+            let answer = format!(
+                "HTTP/1.1 {status} {text}\r\nLocation: http://{target}/empty.php\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let (addr, _, _) = scripted_server(Script::Answer(
+                Box::leak(answer.into_boxed_str()).as_bytes(),
+            ))
+            .await;
+            let mut opts = opts(Duration::from_secs(1));
+            opts.requests = 1;
+
+            let err = server_at(addr)
+                .upload(&client(), &TelemetryLog::new(), &opts)
+                .await
+                .expect_err("a redirected upload is no measurement");
+
+            assert_eq!(
+                err.to_string(),
+                format!("the upload request returned HTTP {status} {text}")
+            );
+            assert_eq!(target_requests.load(Ordering::SeqCst), 0, "{status}");
+        }
+    }
+
+    /// A server that takes a small payload at once and never answers is not
+    /// measured: the payload was handed over within `SENDING_PROOF`, so the
+    /// request was waiting, not sending, when the window closed.
+    #[tokio::test]
+    async fn an_upload_taken_at_once_and_never_answered_fails() {
+        let (addr, _, read) = scripted_server(Script::Hang).await;
+        let mut opts = opts(Duration::from_secs(1));
+        opts.requests = 1;
+        opts.upload_size = 16;
+
+        let err = server_at(addr)
+            .upload(&client(), &TelemetryLog::new(), &opts)
+            .await
+            .expect_err("an unanswered upload taken at once is no measurement");
+
+        assert_eq!(
+            err.to_string(),
+            "no upload request was answered before the test ended"
+        );
+        assert_eq!(
+            read.load(Ordering::SeqCst),
+            16 * 1024,
+            "the payload never arrived"
+        );
+    }
+
+    /// On a slow uplink no payload gets through before the window closes.
+    /// What was sent is the measurement then, as it always was.
+    #[tokio::test]
+    async fn an_upload_counts_what_a_slow_uplink_sent() {
+        let (addr, _, read) = scripted_server(Script::ReadSlowly).await;
+        let mut opts = opts(Duration::from_secs(1));
+        opts.requests = 1;
+        // far more than the buffers on the way take in a second
+        opts.upload_size = 32 * 1024;
+
+        let (_, total) = server_at(addr)
+            .upload(&client(), &TelemetryLog::new(), &opts)
+            .await
+            .expect("a request still sending when the window closed is a measurement");
+
+        assert!(total > 0, "nothing was counted");
+        assert!(read.load(Ordering::SeqCst) > 0, "nothing arrived");
+    }
+
+    /// A body that never ends can be cut by the server with 413 once it has
+    /// read as much as it takes. That is how such a request ends, not a
+    /// refusal, however soon it comes, and what crossed is counted.
+    #[tokio::test]
+    async fn an_endless_upload_cut_with_413_counts() {
+        let (addr, _, read) = scripted_server(Script::AnswerAfter(
+            4 << 20,
+            b"HTTP/1.1 413 Request Entity Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ))
+        .await;
+        let mut opts = opts(Duration::from_secs(1));
+        opts.requests = 1;
+        opts.no_prealloc = true;
+
+        let (_, total) = server_at(addr)
+            .upload(&client(), &TelemetryLog::new(), &opts)
+            .await
+            .expect("a stream the server cut is a measurement");
+
+        assert!(total > 0, "nothing was counted");
+        assert!(
+            read.load(Ordering::SeqCst) >= 4 << 20,
+            "the server did not read 4 MiB"
         );
     }
 }

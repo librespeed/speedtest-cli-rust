@@ -84,6 +84,12 @@ impl BytesCounter {
         *self.total.lock().unwrap() += n;
     }
 
+    /// Takes back `n` bytes that were counted for a request that failed.
+    pub fn discount(&self, n: u64) {
+        let mut total = self.total.lock().unwrap();
+        *total = total.saturating_sub(n);
+    }
+
     /// Total bytes read or written, at most what the wire ceiling allows.
     pub fn total(&self) -> u64 {
         let counted = *self.total.lock().unwrap();
