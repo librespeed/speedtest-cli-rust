@@ -69,8 +69,16 @@ pub async fn do_speed_test(
     let delimiter = cli.csv_delimiter_byte()?;
     let mut reps_json: Vec<JSONReport> = Vec::new();
     let mut reps_csv: Vec<CSVReport> = Vec::new();
-    // Each server that did not answer its probe, and why.
-    let mut down: Vec<(String, String)> = Vec::new();
+    // Each server that gave no result, and why: it did not answer its probe,
+    // or its download or upload test failed.
+    let mut down: Vec<DownServer> = Vec::new();
+
+    // A blank line after each server when testing several.
+    let separate = || {
+        if servers.len() > 1 && !out.quiet {
+            output::write_ui_blank();
+        }
+    };
 
     for current_server in servers {
         let tlog = TelemetryLog::new();
@@ -105,19 +113,17 @@ pub async fn do_speed_test(
 
         let status = current_server.is_up(out, ctx.client, &tlog).await;
         if let Some(why) = status.down_reason {
-            let label = format!(
-                "{} ({})",
-                output::sanitize(&current_server.name),
-                output::sanitize(&hostname)
-            );
+            let label = server_label(current_server, &hostname);
             write_ui!(
                 out,
                 "Selected server {label} is not responding at the moment, try again later\n"
             );
-            if servers.len() > 1 && !out.quiet {
-                output::write_ui_blank();
-            }
-            down.push((label, why));
+            separate();
+            down.push(DownServer {
+                server: label,
+                reason: why,
+                answered: false,
+            });
             continue;
         }
 
@@ -221,7 +227,19 @@ pub async fn do_speed_test(
             let start = Instant::now();
             let (mbps, bytes) = match current_server.download(ctx.client, &tlog, &opts).await {
                 Ok(v) => v,
-                Err(e) => return Err(report_failure("Failed to get download speed", e)),
+                Err(e) => {
+                    // with one server the error that ends the run says it
+                    if servers.len() > 1 {
+                        write_error!("Failed to get download speed: {}\n", output::error_text(&e));
+                    }
+                    down.push(DownServer {
+                        server: server_label(current_server, &hostname),
+                        reason: output::error_text(&e),
+                        answered: true,
+                    });
+                    separate();
+                    continue;
+                }
             };
             write_debug!(
                 out,
@@ -249,7 +267,19 @@ pub async fn do_speed_test(
             let start = Instant::now();
             let (mbps, bytes) = match current_server.upload(ctx.client, &tlog, &opts).await {
                 Ok(v) => v,
-                Err(e) => return Err(report_failure("Failed to get upload speed", e)),
+                Err(e) => {
+                    // with one server the error that ends the run says it
+                    if servers.len() > 1 {
+                        write_error!("Failed to get upload speed: {}\n", output::error_text(&e));
+                    }
+                    down.push(DownServer {
+                        server: server_label(current_server, &hostname),
+                        reason: output::error_text(&e),
+                        answered: true,
+                    });
+                    separate();
+                    continue;
+                }
             };
             write_debug!(
                 out,
@@ -351,16 +381,13 @@ pub async fn do_speed_test(
             });
         }
 
-        // Add a blank line after each test when testing multiple servers.
-        if servers.len() > 1 && !out.quiet {
-            output::write_ui_blank();
-        }
+        separate();
     }
 
-    // No server answered: fail instead of printing an empty report, which with
-    // exit status 0 would pass for a result. A server that got this far was
-    // measured or is in `down`, every other path returns, so the report has
-    // something in it whenever this lets the run through.
+    // No server gave a result: fail instead of printing an empty report, which
+    // with exit status 0 would pass for a result. A server that got this far
+    // was measured or is in `down`, every other path returns, so the report
+    // has something in it whenever this lets the run through.
     if down.len() == servers.len() {
         return Err(none_responding(&down));
     }
@@ -397,18 +424,57 @@ fn report_failure(what: &str, e: anyhow::Error) -> anyhow::Error {
     e
 }
 
-/// The error for a run whose servers were all down: each one and its cause.
-fn none_responding(down: &[(String, String)]) -> anyhow::Error {
+/// A selected server that gave no result.
+struct DownServer {
+    /// Name and host, ready to print.
+    server: String,
+    reason: String,
+    /// Whether it answered its probe and then failed its download or upload
+    /// test, rather than not answering at all.
+    answered: bool,
+}
+
+/// A server's name and host as the errors name it.
+fn server_label(server: &Server, hostname: &str) -> String {
+    format!(
+        "{} ({})",
+        output::sanitize(&server.name),
+        output::sanitize(hostname)
+    )
+}
+
+/// The error for a run in which no server gave a result: each one and its
+/// cause. A server that answered its probe did respond, so with one of those
+/// among them the text speaks of results instead.
+fn none_responding(down: &[DownServer]) -> anyhow::Error {
+    let answered = down.iter().any(|d| d.answered);
     match down {
-        [(server, why)] => anyhow::anyhow!("Selected server {server} is not responding: {why}"),
-        _ => anyhow::anyhow!(
-            "None of the {} selected servers is responding: {}",
-            down.len(),
-            down.iter()
-                .map(|(server, why)| format!("{server}: {why}"))
-                .collect::<Vec<_>>()
-                .join("; ")
+        [d] if answered => {
+            anyhow::anyhow!("Selected server {} gave no result: {}", d.server, d.reason)
+        }
+        [d] => anyhow::anyhow!(
+            "Selected server {} is not responding: {}",
+            d.server,
+            d.reason
         ),
+        _ => {
+            let causes = down
+                .iter()
+                .map(|d| format!("{}: {}", d.server, d.reason))
+                .collect::<Vec<_>>()
+                .join("; ");
+            if answered {
+                anyhow::anyhow!(
+                    "None of the {} selected servers gave a result: {causes}",
+                    down.len()
+                )
+            } else {
+                anyhow::anyhow!(
+                    "None of the {} selected servers is responding: {causes}",
+                    down.len()
+                )
+            }
+        }
     }
 }
 
