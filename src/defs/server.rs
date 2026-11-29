@@ -22,7 +22,7 @@ use crate::ping::{compute_jitter, icmp_rtts, resolve_host};
 use crate::quote::GoQuote;
 use crate::spinner::Spinner;
 use crate::util::{avg, go_duration, stddev, url_join_path};
-use crate::{write_debug, write_ui};
+use crate::{output, write_debug, write_ui};
 
 /// The stagger between starting concurrent transfer streams.
 const RAMP_UP_DELAY: Duration = Duration::from_millis(200);
@@ -75,6 +75,11 @@ pub struct TransferOptions {
     pub upload_size: usize,
     pub no_prealloc: bool,
     pub duration: Duration,
+    /// Whether the server's probe was redirected. Only such a server is
+    /// asked where its upload URL is, see `Server::upload`. One that redirects
+    /// the POST of its upload and not the GET of the probe is not asked, so
+    /// its upload gets the redirect as its answer and fails.
+    pub probe_redirected: bool,
 }
 
 impl Server {
@@ -182,7 +187,10 @@ impl Server {
                         GoQuote(&body)
                     );
                 }
-                ServerStatus::of_answer(status, &body, body_error, facts.tls)
+                ServerStatus {
+                    redirected: facts.redirected,
+                    ..ServerStatus::of_answer(status, &body, body_error, facts.tls)
+                }
             }
             Err(e) => {
                 write_debug!(out, "Error checking for server status: {e:#}\n");
@@ -482,6 +490,26 @@ impl Server {
         let t = Instant::now();
         let out = opts.out;
 
+        // The payload has to go where the upload URL is, and a redirect moves
+        // it. A server whose probe was redirected is asked for that place. One
+        // whose probe was not gets no request it did not get before. This
+        // comes before the wire is metered, so that what the lookup writes
+        // does not raise the ceiling on the upload total.
+        let mut url = url_join_path(&self.get_url()?, &self.upload_url);
+        if opts.probe_redirected {
+            url = match upload_target(out, client, &url).await {
+                Ok(url) => url,
+                Err(e) => {
+                    write_debug!(
+                        out,
+                        "Failed to follow the upload URL: {}\n",
+                        output::error_text(&e)
+                    );
+                    return Err(e);
+                }
+            };
+        }
+
         let mut counter = BytesCounter::new();
         counter.set_mebi(opts.use_mebi);
         // The body counts frames as hyper takes them, which runs ahead of what
@@ -508,7 +536,7 @@ impl Server {
         let job = UploadJob {
             out,
             client: client.clone(),
-            url: url_join_path(&self.get_url()?, &self.upload_url),
+            url,
             payload,
             counter: counter.clone(),
             outcome: Arc::new(Outcome::default()),
@@ -708,6 +736,8 @@ pub struct ServerStatus {
     /// What the probe's connection negotiated. Kept whatever the status, but
     /// not for an answer that carried a body or broke off.
     pub tls: Option<crate::http::TlsFacts>,
+    /// Whether the probe was redirected before its answer.
+    pub redirected: bool,
 }
 
 impl ServerStatus {
@@ -720,6 +750,7 @@ impl ServerStatus {
         ServerStatus {
             down_reason: Some(reason),
             tls: None,
+            redirected: false,
         }
     }
 
@@ -751,6 +782,8 @@ impl ServerStatus {
         ServerStatus {
             down_reason,
             tls: tls.filter(|_| complete_and_empty),
+            // Set by the caller, which knows how the answer was reached.
+            redirected: false,
         }
     }
 }
@@ -1017,6 +1050,158 @@ async fn upload_once(job: UploadJob, worker: usize) -> usize {
         }
     }
     worker
+}
+
+/// How long `upload_target` may take in all.
+const UPLOAD_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Finds where the upload URL is, by sending it a POST without a body and
+/// going where the answers point. The upload does not follow a redirect: a
+/// 301 or 302 would turn it into a GET without the payload, and a 307 or 308
+/// cannot send the stream again. The payload would go to a server that only
+/// redirects, and nothing behind it would be measured.
+///
+/// A 303 is left alone. It answers a POST the server has taken and names a
+/// page to read, not another place to send the data to.
+///
+/// The payload stays with the listed server. A redirect may lead to another
+/// path there, and from plain HTTP to HTTPS, which is what the public servers
+/// that redirect their upload do. A redirect to another host or port is an
+/// error, and so is one from https to http and the tenth redirect, which the
+/// client refuses for every request. Nothing is sent to the place such a
+/// redirect names.
+///
+/// Unless the redirects end at a place that takes the empty POST, the test
+/// runs against the listed URL as it did before. That POST shows only that
+/// the place answers. Whether it reads the payload is not known, just as it is
+/// not known for the listed URL.
+async fn upload_target(out: Output, client: &HttpClient, listed: &Url) -> anyhow::Result<Url> {
+    let lookup = async {
+        let mut target = listed.clone();
+        let mut redirects = 0;
+        loop {
+            let deadline = stream_deadline(client);
+            let resp = match within(
+                deadline,
+                client.send_streaming_once(Method::POST, &target, RequestBody::Empty),
+            )
+            .await
+            .unwrap_or_else(|| Err(TimedOut(client.timeout()).into()))
+            {
+                Ok(resp) => resp,
+                Err(e) => {
+                    write_debug!(
+                        out,
+                        "Could not ask where the upload URL is: {}\n",
+                        output::error_text(&e)
+                    );
+                    return Ok(listed.clone());
+                }
+            };
+            let status = resp.status();
+            let location = resp
+                .headers()
+                .get(http::header::LOCATION)
+                .and_then(|l| l.to_str().ok())
+                .filter(|l| !l.is_empty())
+                .map(str::to_string);
+            // a short page is read, so that the next hop can use the connection
+            let read = async {
+                let mut body = resp.into_body();
+                let mut read = 0;
+                while read < UPLOAD_PROBE_PAGE {
+                    match body.frame().await {
+                        Some(Ok(frame)) => read += frame.data_ref().map_or(0, |d| d.len()),
+                        _ => break,
+                    }
+                }
+            };
+            within(deadline, read).await;
+
+            match status {
+                StatusCode::MOVED_PERMANENTLY
+                | StatusCode::FOUND
+                | StatusCode::TEMPORARY_REDIRECT
+                | StatusCode::PERMANENT_REDIRECT => {
+                    let Some(next) = location.and_then(|l| target.join(&l).ok()) else {
+                        write_debug!(out, "The upload URL redirects without a usable Location\n");
+                        return Ok(listed.clone());
+                    };
+                    let shown = without_query(&next);
+                    write_debug!(
+                        out,
+                        "The upload URL redirects to {}\n",
+                        output::sanitize(&shown)
+                    );
+                    redirects += 1;
+                    if target.scheme() == "https" && next.scheme() == "http" {
+                        anyhow::bail!(
+                            "Post \"{shown}\": refusing to follow a redirect from https to http"
+                        );
+                    }
+                    if redirects == MAX_UPLOAD_REDIRECTS {
+                        anyhow::bail!(
+                            "Post \"{shown}\": stopped after {MAX_UPLOAD_REDIRECTS} redirects"
+                        );
+                    }
+                    if !same_server(listed, &next) {
+                        anyhow::bail!(
+                            "Post \"{shown}\": the upload URL redirects to another server"
+                        );
+                    }
+                    target = next;
+                }
+                _ if status.is_success() => return Ok(target),
+                _ => {
+                    if redirects > 0 {
+                        write_debug!(
+                            out,
+                            "The upload URL redirects to a place that answers HTTP {}, using the listed one\n",
+                            status.as_u16()
+                        );
+                    }
+                    return Ok(listed.clone());
+                }
+            }
+        }
+    };
+    match tokio::time::timeout(UPLOAD_PROBE_TIMEOUT, lookup).await {
+        Ok(result) => result,
+        Err(_) => {
+            write_debug!(
+                out,
+                "Could not ask where the upload URL is: no answer within {UPLOAD_PROBE_TIMEOUT:?}\n"
+            );
+            Ok(listed.clone())
+        }
+    }
+}
+
+/// How much of a page `upload_target` reads before it goes on.
+const UPLOAD_PROBE_PAGE: usize = 2 << 10;
+/// The redirect `upload_target` stops at, as every request does: the tenth.
+const MAX_UPLOAD_REDIRECTS: usize = 10;
+
+/// Whether `next` is at the server of the listed URL: the same host and port,
+/// and the same scheme or HTTPS in place of plain HTTP. The URL parser leaves
+/// out a scheme's default port, so `http://h` may become `https://h`.
+fn same_server(listed: &Url, next: &Url) -> bool {
+    listed.host_str() == next.host_str()
+        && listed.port() == next.port()
+        && (listed.scheme() == next.scheme()
+            || (listed.scheme() == "http" && next.scheme() == "https"))
+}
+
+/// `url` as a message shows it: without a password, a query or a fragment,
+/// any of which can carry a token.
+fn without_query(url: &Url) -> String {
+    let mut shown = url.clone();
+    shown.set_query(None);
+    shown.set_fragment(None);
+    if shown.password().is_some() {
+        let _ = shown.set_password(Some("xxxxx"));
+    }
+    shown.to_string()
 }
 
 /// When `--timeout` runs out for a transfer stream starting now, or `None` when
@@ -1496,6 +1681,7 @@ mod transfer_tests {
             upload_size: 1,
             no_prealloc: false,
             duration,
+            probe_redirected: false,
         }
     }
 
@@ -2247,5 +2433,427 @@ mod transfer_tests {
             read.load(Ordering::SeqCst) >= 4 << 20,
             "the server did not read 4 MiB"
         );
+    }
+}
+
+/// The upload's lookup of where its URL is, against servers that move it.
+#[cfg(test)]
+mod upload_target_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::http::{BindOptions, HttpClient, TlsSettings};
+
+    /// One request as a test server saw it.
+    struct Seen<'a> {
+        method: &'a str,
+        path: &'a str,
+        host: &'a str,
+        body: usize,
+    }
+
+    /// Serves every request with `answer`, which gets the request with its
+    /// body read and returns the head to write. Every answer closes its
+    /// connection.
+    async fn router<F>(answer: F) -> std::net::SocketAddr
+    where
+        F: Fn(&Seen) -> String + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let answer = Arc::new(answer);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let answer = answer.clone();
+                tokio::spawn(async move {
+                    let mut seen = Vec::new();
+                    let mut buf = [0u8; 16384];
+                    let head = loop {
+                        if let Some(at) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break at + 4;
+                        }
+                        match stream.read(&mut buf).await {
+                            Ok(n) if n > 0 => seen.extend_from_slice(&buf[..n]),
+                            _ => return,
+                        }
+                    };
+                    let text = String::from_utf8_lossy(&seen[..head]).into_owned();
+                    let header = |name: &str| {
+                        text.lines().find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+                        })
+                    };
+                    let length: usize = header("content-length")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    let host = header("host").unwrap_or_default();
+                    let mut parts = text.split_whitespace();
+                    let method = parts.next().unwrap_or_default().to_string();
+                    let path = parts.next().unwrap_or_default().to_string();
+                    let mut body = seen.len() - head;
+                    while body < length {
+                        match stream.read(&mut buf).await {
+                            Ok(n) if n > 0 => body += n,
+                            _ => return,
+                        }
+                    }
+                    let head = answer(&Seen {
+                        method: &method,
+                        path: &path,
+                        host: &host,
+                        body,
+                    });
+                    let _ = stream.write_all(head.as_bytes()).await;
+                });
+            }
+        });
+        addr
+    }
+
+    fn ok() -> String {
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+    }
+
+    fn redirect(status: u16, to: &str) -> String {
+        format!("HTTP/1.1 {status} Moved\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+
+    /// What one place on a test server has seen of uploads.
+    #[derive(Default)]
+    struct Uploads {
+        empty_posts: AtomicUsize,
+        payload: AtomicUsize,
+        requests: AtomicUsize,
+    }
+
+    impl Uploads {
+        fn count(&self, seen: &Seen) {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            if seen.method != "POST" {
+                return;
+            }
+            if seen.body == 0 {
+                self.empty_posts.fetch_add(1, Ordering::SeqCst);
+            }
+            self.payload.fetch_add(seen.body, Ordering::SeqCst);
+        }
+
+        fn get(&self) -> (usize, usize, usize) {
+            (
+                self.empty_posts.load(Ordering::SeqCst),
+                self.payload.load(Ordering::SeqCst),
+                self.requests.load(Ordering::SeqCst),
+            )
+        }
+    }
+
+    fn client() -> HttpClient {
+        HttpClient::new(
+            BindOptions::default(),
+            &TlsSettings {
+                ca_cert: None,
+                skip_verify: false,
+                http2: false,
+            },
+            Duration::from_secs(5),
+            3,
+            "test",
+        )
+        .unwrap()
+    }
+
+    fn opts(probe_redirected: bool) -> TransferOptions {
+        TransferOptions {
+            out: Output {
+                quiet: true,
+                ..Output::default()
+            },
+            use_bytes: false,
+            use_mebi: false,
+            requests: 2,
+            chunks: 1,
+            upload_size: 16,
+            no_prealloc: false,
+            duration: Duration::from_millis(500),
+            probe_redirected,
+        }
+    }
+
+    fn server_at(addr: std::net::SocketAddr) -> Server {
+        Server {
+            server: format!("http://{addr}/"),
+            download_url: "garbage.php".into(),
+            upload_url: "empty.php".into(),
+            ping_url: "empty.php".into(),
+            ..Default::default()
+        }
+    }
+
+    /// A server that has moved gets the payload at its new place. Its probe
+    /// is redirected, so the upload asks once, with an empty POST, where its
+    /// URL is. Sent to the listed URL, the payload would only reach a server
+    /// that redirects.
+    #[tokio::test]
+    async fn an_upload_goes_where_its_url_redirects() {
+        for status in [301, 302, 307, 308] {
+            let listed = Arc::new(Uploads::default());
+            let moved = Arc::new(Uploads::default());
+            let (l, m) = (listed.clone(), moved.clone());
+            let addr = router(move |seen| {
+                if seen.path.starts_with("/moved/") {
+                    m.count(seen);
+                    return ok();
+                }
+                l.count(seen);
+                redirect(status, &format!("/moved{}", seen.path))
+            })
+            .await;
+            let server = server_at(addr);
+
+            let up = server
+                .is_up(Output::default(), &client(), &TelemetryLog::new())
+                .await;
+            assert!(
+                up.up() && up.redirected,
+                "{status}: the probe was redirected"
+            );
+            let (_, total) = server
+                .upload(&client(), &TelemetryLog::new(), &opts(up.redirected))
+                .await
+                .unwrap_or_else(|e| panic!("{status}: {e:#}"));
+
+            let (listed_asked, listed_payload, _) = listed.get();
+            let (moved_asked, moved_payload, _) = moved.get();
+            assert_eq!(
+                listed_payload, 0,
+                "{status}: payload went to the URL that redirects"
+            );
+            assert_eq!(
+                (listed_asked, moved_asked),
+                (1, 1),
+                "{status}: one empty POST at each place"
+            );
+            assert!(
+                moved_payload > 0 && total > 0,
+                "{status}: no payload at the new place"
+            );
+        }
+    }
+
+    /// A server whose probe is not redirected is asked nothing before the
+    /// upload. It gets the requests it always got.
+    #[tokio::test]
+    async fn a_server_whose_probe_is_not_redirected_is_asked_nothing() {
+        let seen = Arc::new(Uploads::default());
+        let s = seen.clone();
+        let addr = router(move |r| {
+            s.count(r);
+            ok()
+        })
+        .await;
+        let server = server_at(addr);
+
+        let up = server
+            .is_up(Output::default(), &client(), &TelemetryLog::new())
+            .await;
+        assert!(up.up() && !up.redirected);
+        server
+            .upload(&client(), &TelemetryLog::new(), &opts(up.redirected))
+            .await
+            .expect("an accepted upload is a measurement");
+
+        let (asked, payload, _) = seen.get();
+        assert_eq!(asked, 0, "the server got POSTs without a body");
+        assert!(payload > 0, "nothing was uploaded");
+    }
+
+    /// The upload stays with the listed server. A redirect to another port or
+    /// another host name ends the test before anything is sent there, not
+    /// even the empty POST.
+    #[tokio::test]
+    async fn an_upload_stays_with_the_listed_server() {
+        let elsewhere = Arc::new(Uploads::default());
+        let e = elsewhere.clone();
+        let other = router(move |seen| {
+            e.count(seen);
+            ok()
+        })
+        .await;
+
+        for (place, status) in [("port", 301), ("port", 307), ("host", 301), ("host", 307)] {
+            let listed = Arc::new(Uploads::default());
+            let (l, e) = (listed.clone(), elsewhere.clone());
+            let addr = router(move |seen| {
+                if seen.host.starts_with("localhost:") {
+                    e.count(seen);
+                    return ok();
+                }
+                l.count(seen);
+                let port = seen.host.rsplit(':').next().unwrap_or_default();
+                let there = match place {
+                    "port" => format!("http://{other}"),
+                    _ => format!("http://localhost:{port}"),
+                };
+                redirect(status, &format!("{there}/moved{}", seen.path))
+            })
+            .await;
+
+            let err = server_at(addr)
+                .upload(&client(), &TelemetryLog::new(), &opts(true))
+                .await
+                .expect_err("an upload sent elsewhere is no measurement");
+
+            assert!(
+                err.to_string()
+                    .ends_with("the upload URL redirects to another server"),
+                "{place} {status}: {err:#}"
+            );
+            assert_eq!(
+                elsewhere.get().2,
+                0,
+                "{place} {status}: a request went elsewhere"
+            );
+            let (asked, payload, _) = listed.get();
+            assert_eq!(
+                (asked, payload),
+                (1, 0),
+                "{place} {status}: one empty POST, no payload"
+            );
+        }
+    }
+
+    /// Redirects that lead nowhere end where the client ends them for every
+    /// request, and before any payload is sent.
+    #[tokio::test]
+    async fn the_lookup_stops_following_a_loop() {
+        let seen = Arc::new(Uploads::default());
+        let s = seen.clone();
+        let addr = router(move |r| {
+            s.count(r);
+            redirect(307, r.path)
+        })
+        .await;
+
+        let err = server_at(addr)
+            .upload(&client(), &TelemetryLog::new(), &opts(true))
+            .await
+            .expect_err("a loop is no measurement");
+
+        assert!(
+            err.to_string().ends_with("stopped after 10 redirects"),
+            "{err:#}"
+        );
+        let (asked, payload, _) = seen.get();
+        assert_eq!((asked, payload), (10, 0), "ten empty POSTs and no payload");
+    }
+
+    /// Unless the redirects end at a place that takes the empty POST, the
+    /// server is tested the way it was before, against the listed URL.
+    #[tokio::test]
+    async fn the_upload_does_not_depend_on_the_empty_post() {
+        let answers: [fn(&Seen) -> String; 3] = [
+            |_| {
+                "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            },
+            |_| "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+            |_| redirect(302, "/elsewhere"),
+        ];
+        for (i, answer) in answers.into_iter().enumerate() {
+            let addr = router(move |seen| match (seen.path, seen.body) {
+                ("/empty.php", 0) => answer(seen),
+                ("/empty.php", _) => ok(),
+                _ => "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+            })
+            .await;
+
+            let (_, total) = server_at(addr)
+                .upload(&client(), &TelemetryLog::new(), &opts(true))
+                .await
+                .unwrap_or_else(|e| panic!("answer {i}: {e:#}"));
+            assert!(total > 0, "answer {i}: nothing was uploaded");
+        }
+    }
+
+    /// The empty POST shows only that a place answers. One that answers
+    /// without reading gets the payload all the same, as a listed URL that
+    /// does so does.
+    #[tokio::test]
+    async fn the_upload_goes_where_the_empty_post_is_answered() {
+        let moved = Arc::new(Uploads::default());
+        let listed = Arc::new(Uploads::default());
+        let (m, l) = (moved.clone(), listed.clone());
+        let addr = router(move |seen| {
+            if seen.path == "/moved/empty.php" {
+                m.count(seen);
+                return ok();
+            }
+            l.count(seen);
+            redirect(307, "/moved/empty.php")
+        })
+        .await;
+
+        server_at(addr)
+            .upload(&client(), &TelemetryLog::new(), &opts(true))
+            .await
+            .expect("an accepted upload is a measurement");
+
+        assert!(
+            moved.get().1 > 0,
+            "no payload went to the place that answered"
+        );
+        assert_eq!(listed.get().1, 0, "payload went to the listed URL");
+    }
+
+    #[test]
+    fn same_server_keeps_the_host_and_port_and_may_move_to_https() {
+        for (listed, next, want) in [
+            ("http://h/empty.php", "/moved/empty.php", true),
+            (
+                "http://h:8080/empty.php",
+                "http://h:8080/moved/empty.php",
+                true,
+            ),
+            (
+                "https://h:8443/empty.php",
+                "https://h:8443/moved/empty.php",
+                true,
+            ),
+            ("http://h/empty.php", "https://h/empty.php", true),
+            ("http://h:8080/empty.php", "https://h:8080/empty.php", true),
+            ("http://[::1]/empty.php", "https://[::1]/empty.php", true),
+            ("https://h/empty.php", "http://h/empty.php", false),
+            ("http://h/empty.php", "http://h:8080/empty.php", false),
+            ("http://h:8080/empty.php", "https://h:8443/empty.php", false),
+            ("http://h/empty.php", "https://h:8443/empty.php", false),
+            ("http://h/empty.php", "http://www.h/empty.php", false),
+            ("http://h/empty.php", "http://other/empty.php", false),
+            ("http://h/empty.php", "//other/empty.php", false),
+            (
+                "http://127.0.0.1/empty.php",
+                "http://localhost/empty.php",
+                false,
+            ),
+            // The parser leaves out a scheme's default port and lowercases a
+            // host name, so these are the same server here. The Go client
+            // compares the host as written and refuses them.
+            ("http://h:80/empty.php", "https://h/empty.php", true),
+            ("http://h/empty.php", "https://h:443/empty.php", true),
+            ("http://H/empty.php", "http://h/empty.php", true),
+        ] {
+            let listed = Url::parse(listed).unwrap();
+            let next = listed.join(next).unwrap();
+            assert_eq!(same_server(&listed, &next), want, "{listed} -> {next}");
+        }
+    }
+
+    /// A redirect URL is shown without what can carry a token.
+    #[test]
+    fn without_query_drops_what_can_carry_a_token() {
+        let url = Url::parse("https://user:secret@h/empty.php?token=abc#frag").unwrap();
+        assert_eq!(without_query(&url), "https://user:xxxxx@h/empty.php");
     }
 }

@@ -208,6 +208,7 @@ pub async fn do_speed_test(
             upload_size: cli.upload_size as usize,
             no_prealloc: cli.no_pre_allocate,
             duration: Duration::from_secs(cli.duration),
+            probe_redirected: status.redirected,
         };
 
         // Download.
