@@ -31,7 +31,6 @@ pub struct Cli {
     pub version: bool,
 
     /// Force IPv4 only
-    // Both may be given; --ipv4 wins, the precedence the Go client applies.
     #[arg(long = "ipv4", short = '4')]
     pub ipv4: bool,
 
@@ -161,7 +160,6 @@ pub struct Cli {
 
     /// Force HTTPS for every test server, whichever scheme the server list
     /// gives. Does not affect how the server list itself is fetched
-    // Both may be given; --secure wins, as it does in the Go client.
     #[arg(long)]
     pub secure: bool,
 

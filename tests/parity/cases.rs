@@ -11,7 +11,7 @@ use crate::compare::View;
 
 /// The commit of librespeed/speedtest-cli the expectations were recorded
 /// against. CI builds exactly this one; keep `.github/workflows/ci.yml` in step.
-pub const GO_COMMIT: &str = "8aefd77bd4bde428cd86d3622102f0ac0443d96e";
+pub const GO_COMMIT: &str = "0bf0ae364f11782e543a045b6604859a8d1b69db";
 
 /// Why a difference is there: the words of README.md that explain it, so a
 /// difference nobody documented cannot be declared.
@@ -517,6 +517,11 @@ fn usage() -> Vec<Case> {
             SERVERS,
             &["--source", "1.2.3.4", "--interface", "lo0", "--list"],
         ),
+        listed("ipv4_and_ipv6", SERVERS, &["--ipv4", "--ipv6", "--list"]),
+        listed("secure_and_insecure", SERVERS, &["--secure", "--insecure", "--list"]),
+        listed("simple_and_json", SERVERS, &["--simple", "--json", "--list"]),
+        listed("simple_and_csv", SERVERS, &["--simple", "--csv", "--list"]),
+        listed("simple_and_json_stream", SERVERS, &["--simple", "--json-stream", "--list"]),
         listed("telemetry_level_bad", SERVERS, &["--telemetry-level", "bogus", "--list"]),
         case("help_and_bogus", &["--help", "--bogus-flag"]).view(View::Help)
         .stdout(
@@ -605,6 +610,16 @@ fn numbers() -> Vec<Case> {
                 "--json", "--debug",
             ],
         ),
+        listed("upload_size_max", SERVERS, &["--upload-size", "2097152"]),
+        listed("upload_size_0_list", SERVERS, &["--upload-size", "0", "--list"]),
+        listed(
+            "upload_size_0_unused",
+            SERVERS,
+            &[
+                "--duration", "0", "--server", "1", "--upload-size", "0", "--no-upload",
+                "--json", "--debug",
+            ],
+        ),
         listed(
             "chunks_octal",
             SERVERS,
@@ -645,6 +660,8 @@ fn files() -> Vec<Case> {
             ],
         ),
         listed("ca_cert_missing", SERVERS, &["--ca-cert", MISSING, "--list"]),
+        // A server list is a file without a certificate.
+        listed("ca_cert_no_certificate", SERVERS, &["--ca-cert", EMPTY, "--list"]),
         case("local_json_missing", &["--local-json", MISSING, "--no-icmp", "--list"]),
         case("local_json_dir", &["--local-json", "@FIX@", "--no-icmp", "--list"]),
         case("local_json_bad", &["--local-json", BAD, "--no-icmp", "--list"])

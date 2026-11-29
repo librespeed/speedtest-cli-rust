@@ -32,6 +32,11 @@ const PING_WORKERS: usize = 10;
 /// exhaust memory on a router.
 const MAX_LOCAL_JSON: u64 = 8 * 1024 * 1024;
 
+/// The largest `--upload-size`, in KiB: the Go client's limit, the most whose
+/// byte count fits an `i32`, just under 2 GiB. The same limit holds on every
+/// system, so a value that works on one works on another.
+const MAX_UPLOAD_SIZE: u32 = i32::MAX as u32 / 1024;
+
 /// Which URL scheme the server list entries are forced to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ForceScheme {
@@ -59,6 +64,21 @@ pub async fn run(cli: &Cli) -> anyhow::Result<()> {
         anyhow::bail!("incompatible options 'source' and 'interface'");
     }
 
+    // These pairs contradict each other: only one address family and one
+    // scheme can be forced, and --simple would print its lines into the JSON,
+    // the CSV or the event stream.
+    for (first, second, both) in [
+        ("ipv4", "ipv6", cli.ipv4 && cli.ipv6),
+        ("secure", "insecure", cli.secure && cli.insecure),
+        ("simple", "json", cli.simple && cli.json),
+        ("simple", "csv", cli.simple && cli.csv),
+        ("simple", "json-stream", cli.simple && cli.json_stream),
+    ] {
+        if both {
+            anyhow::bail!("incompatible options '{first}' and '{second}'");
+        }
+    }
+
     if cli.http2 && !cfg!(feature = "http2") {
         anyhow::bail!("this build has no HTTP/2 support, so --http2 cannot be used");
     }
@@ -78,11 +98,29 @@ pub async fn run(cli: &Cli) -> anyhow::Result<()> {
         anyhow::bail!("invalid concurrent requests setting");
     }
 
+    // The upload payload is allocated in one piece of that many KiB. The size
+    // is not used where there is no upload or no payload to allocate, and
+    // neither where the run only lists the servers.
+    if !cli.no_upload && !cli.no_pre_allocate && !cli.list {
+        let size = cli.upload_size;
+        if size < 1 {
+            write_error!("Upload size cannot be lower than 1 KiB: {size} is given\n");
+            anyhow::bail!("invalid upload size setting");
+        }
+        if size > MAX_UPLOAD_SIZE {
+            write_error!(
+                "Upload size cannot be more than {MAX_UPLOAD_SIZE} KiB: {size} is given\n"
+            );
+            anyhow::bail!("invalid upload size setting");
+        }
+    }
+
     // Read here rather than left to the TLS backend, so an unreadable bundle
-    // is reported the way the Go client reports it: the error on its own.
+    // is reported the way the Go client reports it: the error from opening
+    // the file, after the prefix every other error gets.
     if let Some(path) = &cli.ca_cert {
         if let Err(e) = read_file(path, u64::MAX) {
-            output::fatal(e);
+            anyhow::bail!(e);
         }
     }
 

@@ -597,8 +597,8 @@ fn out_of_range_numeric_options_are_rejected() {
     }
 }
 
-// Zero is not a number the Go client refuses, apart from --concurrent, which it
-// refuses in words of its own.
+// Zero is not a number the Go client refuses, apart from --concurrent and
+// --upload-size, which it refuses in words of its own.
 #[test]
 fn concurrent_zero_is_refused_with_the_go_clients_message() {
     let out = run(&["--concurrent", "0", "--list"]);
@@ -610,11 +610,86 @@ fn concurrent_zero_is_refused_with_the_go_clients_message() {
     assert!(stdout_of(&out).is_empty());
 }
 
-// --duration 0, --chunks 0 and --upload-size 0 run, as they do in the Go
-// client: each phase runs only its ramp-up, and the report says what that
-// moved.
+// The bounds are checked before any server is asked, so the backend never
+// sees a request.
 #[test]
-fn zero_duration_chunks_and_upload_size_still_produce_a_report() {
+fn an_upload_size_out_of_range_is_refused_with_the_go_clients_message() {
+    let backend = MockBackend::start();
+    let list = backend.server_list("size");
+    for (size, line) in [
+        ("0", "Upload size cannot be lower than 1 KiB: 0 is given"),
+        (
+            "2097152",
+            "Upload size cannot be more than 2097151 KiB: 2097152 is given",
+        ),
+    ] {
+        let out = run(&[
+            "--upload-size",
+            size,
+            "--local-json",
+            list.to_str().unwrap(),
+        ]);
+        assert_eq!(out.status.code(), Some(1), "--upload-size {size}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            format!("{line}\nTerminated due to error: invalid upload size setting\n")
+        );
+        assert!(stdout_of(&out).is_empty());
+    }
+}
+
+// The size is checked only where a payload is allocated from it.
+#[test]
+fn an_upload_size_that_is_not_used_is_not_checked() {
+    let backend = MockBackend::start();
+    let list = backend.server_list("unused");
+    for unused in ["--no-upload", "--no-pre-allocate"] {
+        for size in ["0", "2097152"] {
+            let argv = [
+                "--server",
+                "1",
+                "--no-icmp",
+                "--duration",
+                "0",
+                unused,
+                "--upload-size",
+                size,
+                "--local-json",
+                list.to_str().unwrap(),
+            ];
+            let out = run(&argv);
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{argv:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    // Listing the servers uploads nothing either.
+    for size in ["0", "2097152"] {
+        let argv = [
+            "--upload-size",
+            size,
+            "--local-json",
+            list.to_str().unwrap(),
+            "--list",
+        ];
+        let out = run(&argv);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{argv:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+// --duration 0 and --chunks 0 run, as they do in the Go client: each phase
+// runs only its ramp-up, and the report says what that moved.
+#[test]
+fn zero_duration_and_chunks_still_produce_a_report() {
     let backend = MockBackend::start();
     let list = backend.server_list("zero");
 
@@ -627,8 +702,6 @@ fn zero_duration_chunks_and_upload_size_still_produce_a_report() {
         "--duration",
         "0",
         "--chunks",
-        "0",
-        "--upload-size",
         "0",
         "--json",
     ]);
@@ -654,8 +727,6 @@ fn command_lines_the_go_client_accepts_are_not_rejected() {
     for args in [
         vec!["--concurrent=100"],
         vec!["--timeout=0"],
-        vec!["--ipv4", "--ipv6"],
-        vec!["--secure", "--insecure"],
         vec!["--upload-size=70000"],
         vec!["--duration=4000"],
         vec!["--chunks=200000"],
@@ -664,6 +735,30 @@ fn command_lines_the_go_client_accepts_are_not_rejected() {
         argv.extend(["--local-json", list.to_str().unwrap(), "--list"]);
         let out = run(&argv);
         assert_eq!(out.status.code(), Some(0), "{args:?} was rejected");
+    }
+}
+
+#[test]
+fn contradicting_options_are_refused_with_the_go_clients_message() {
+    let backend = MockBackend::start();
+    let list = backend.server_list("contradicting");
+    for (args, first, second) in [
+        (vec!["--ipv4", "--ipv6"], "ipv4", "ipv6"),
+        (vec!["-6", "-4"], "ipv4", "ipv6"),
+        (vec!["--secure", "--insecure"], "secure", "insecure"),
+        (vec!["--simple", "--json"], "simple", "json"),
+        (vec!["--csv", "--simple"], "simple", "csv"),
+        (vec!["--simple", "--json-stream"], "simple", "json-stream"),
+    ] {
+        let mut argv = args.clone();
+        argv.extend(["--local-json", list.to_str().unwrap(), "--list"]);
+        let out = run(&argv);
+        assert_eq!(out.status.code(), Some(1), "{args:?} was accepted");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            format!("Terminated due to error: incompatible options '{first}' and '{second}'\n")
+        );
+        assert!(stdout_of(&out).is_empty(), "{args:?}");
     }
 }
 
@@ -872,16 +967,62 @@ fn unreadable_files_are_reported_the_way_the_go_client_reports_them() {
         "{stderr}"
     );
 
-    // An unreadable CA bundle ends the run with the error on its own.
+    // An unreadable CA bundle ends the run like any other error.
     let out = run(&["--ca-cert", missing, "--list"]);
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.starts_with(&format!("open {missing}: ")), "{stderr}");
+    assert!(
+        stderr.starts_with(&format!("Terminated due to error: open {missing}: ")),
+        "{stderr}"
+    );
     assert_eq!(stderr.lines().count(), 1, "{stderr}");
     #[cfg(unix)]
     assert!(
         stderr.ends_with(": no such file or directory\n"),
         "{stderr}"
+    );
+}
+
+// A bundle without a certificate would fail every HTTPS request, so it ends
+// the run, unless verification is off and the bundle is not used. Both TLS
+// backends behave alike, and the same as the Go client.
+#[test]
+fn a_ca_bundle_without_a_certificate_is_refused_unless_verification_is_off() {
+    let backend = MockBackend::start();
+    let list = backend.server_list("no-certificate");
+    let path = list.to_str().unwrap();
+
+    let out = run(&["--ca-cert", path, "--local-json", path, "--list"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.ends_with(&format!(
+            "Terminated due to error: no usable PEM certificate found in {path}\n"
+        )),
+        "{stderr}"
+    );
+    assert!(stdout_of(&out).is_empty());
+
+    let out = run(&[
+        "--ca-cert",
+        path,
+        "--skip-cert-verify",
+        "--local-json",
+        path,
+        "--list",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&format!(
+            "--skip-cert-verify overrides --ca-cert: {path} is not used\n"
+        )),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
     );
 }
 
