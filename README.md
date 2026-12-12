@@ -63,7 +63,7 @@ librespeed-cli --fwmark 42          # Linux only
 
 | Feature | Crypto | Links against | Architectures |
 | --- | --- | --- | --- |
-| `rustls-tls` (default) | rustls + ring | nothing, static | anything, with assembly on x86, x86_64, aarch64 and arm |
+| `rustls-tls` (default) | rustls + aws-lc-rs | nothing, static | what AWS-LC builds for, with assembly on x86, x86_64, aarch64, arm and ppc64le |
 | `native-tls` | system OpenSSL | libopenssl | anything OpenSSL builds for |
 
 ```sh
@@ -74,16 +74,27 @@ HTTP/2 is the `http2` feature, on by default. `--no-default-features` drops it
 as well, so name it again if `--http2` is wanted. A build without it is smaller
 and refuses `--http2`.
 
+The `rustls-tls` build compiles AWS-LC from the source its crate carries. If
+it finds an installed AWS-LC through `OPENSSL_DIR` or pkg-config, it links
+that one instead, and `AWS_LC_SYS_USE_SYSTEM=0` turns the search off.
+Cross-compiling it with GCC 9.0 to 9.3, 10.0 or 10.1 needs
+`CFLAGS=-fno-builtin-memcmp`. Those compilers get the builtin wrong
+([GCC bug 95189](https://gcc.gnu.org/bugzilla/show_bug.cgi?id=95189)), and
+aws-lc-sys can check for that only in a native build. `Cross.toml` sets both
+for builds with `cross`.
+
 > [!IMPORTANT]
-> `ring` has assembly only for x86, x86_64, aarch64 and arm. Elsewhere it runs
-> portable C. On a slow core without crypto instructions that can cost enough
-> throughput for a speed test to measure the CPU instead of the link, and the
-> OpenSSL backend is the better choice there.
+> AWS-LC, the library behind `aws-lc-rs`, has assembly only for x86, x86_64,
+> aarch64, arm and ppc64le. Elsewhere it runs portable C. On a slow core
+> without crypto instructions that can cost enough throughput for a speed test
+> to measure the CPU instead of the link, and the OpenSSL backend is the better
+> choice there.
 >
-> One measurement, on the e500v2 of a Turris 1.x: an HTTPS run against a
-> backend negotiating AES-256-GCM reached 138 Mbps with OpenSSL and 37 Mbps
-> with rustls. AES-128-GCM alone, with 8 KiB buffers, does 18.8 MB/s with
-> OpenSSL and 8.5 MB/s with ring. Other CPUs will give other numbers.
+> One measurement, on the e500v2 of a Turris 1.x, from when rustls here still
+> used `ring`: an HTTPS run against a backend negotiating AES-256-GCM reached
+> 138 Mbps with OpenSSL and 37 Mbps with rustls. AES-128-GCM alone, with 8 KiB
+> buffers, did 18.8 MB/s with OpenSSL and 8.5 MB/s with ring. `aws-lc-rs` has
+> not been measured there. Other CPUs will give other numbers.
 
 ## OpenWrt and Turris
 

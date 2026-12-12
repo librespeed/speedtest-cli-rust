@@ -4,5 +4,9 @@
 # refuses to build AWS-LC with such a compiler, but its check runs a program
 # and is skipped when cross-compiling. Without the builtin the compiler calls
 # the C library's memcmp, which compares all of it.
+#
+# aws-lc-sys also links an AWS-LC it finds installed in place of building its
+# own. AWS_LC_SYS_USE_SYSTEM=0 turns that search off, so a binary built here
+# always carries the AWS-LC compiled with the flag.
 [build.env]
-passthrough = ["CFLAGS=-fno-builtin-memcmp"]
+passthrough = ["CFLAGS=-fno-builtin-memcmp", "AWS_LC_SYS_USE_SYSTEM=0"]

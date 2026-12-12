@@ -43,19 +43,20 @@ path = "src/main.rs"
 
 [features]
 default = ["rustls-tls", "http2"]
-# rustls with the ring crypto provider. Statically linked, no system TLS
-# library needed. ring has assembly only for x86, x86_64, aarch64 and arm and
-# runs portable C elsewhere, which is slow on a core without crypto instructions.
+# rustls with the aws-lc-rs crypto provider. Statically linked, no system TLS
+# library needed. AWS-LC has assembly only for x86, x86_64, aarch64, arm and
+# ppc64le and runs portable C elsewhere, which is slow on a core without crypto
+# instructions.
 rustls-tls = [
     "dep:hyper-rustls",
     "dep:rustls",
     "dep:rustls-native-certs",
     "dep:rustls-pki-types",
 ]
-# Link against the system OpenSSL instead. Faster where ring has no assembly,
-# such as the 32-bit PowerPC e500v2 in Turris 1.x routers. This is what OpenWrt
-# packaging uses: it depends on the libopenssl package instead of carrying a
-# TLS library of its own.
+# Link against the system OpenSSL instead, for a CPU where AWS-LC has no
+# assembly, such as the 32-bit PowerPC e500v2 in Turris 1.x routers. This is
+# what OpenWrt packaging uses: it depends on the libopenssl package instead of
+# carrying a TLS library of its own.
 native-tls = ["dep:hyper-tls", "dep:native-tls", "dep:tokio-native-tls"]
 # HTTP/2 behind --http2. Without it the option is refused and h2 is not
 # compiled in, which is what a size-constrained build such as OpenWrt's wants.
@@ -71,7 +72,7 @@ http = "1"
 http-body = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "tls12", "ring", "rustls-native-certs"], optional = true }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "tls12", "aws-lc-rs", "rustls-native-certs"], optional = true }
 # alpn: without it hyper-tls compiles out its report of the negotiated
 # protocol, so hyper would write an HTTP/1.1 head onto a connection both ends
 # agreed to speak h2 on. It forwards to native-tls/alpn, already enabled.
@@ -80,7 +81,11 @@ hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", 
 libc = "0.2"
 native-tls = { version = "0.2", features = ["alpn"], optional = true }
 rand = "0.10"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"], optional = true }
+# 0.23.48 offers the hybrid post-quantum key exchange first. Before it that
+# took the prefer-post-quantum feature, and without it the group came last
+# with no key share, so a server that prefers it, as OpenSSL 3.5 does, asked
+# for a second ClientHello.
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"], optional = true }
 rustls-native-certs = { version = "0.8", optional = true }
 rustls-pki-types = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }
@@ -113,6 +118,6 @@ time = { version = "0.3", default-features = false, features = ["std"] }
 icu_properties = "2.2"
 serde_json = "1"
 # The TLS server in tests/alpn.rs, so ALPN is checked with either backend.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 # Paused clock for the connection racing tests.
 tokio = { version = "1", features = ["test-util"] }

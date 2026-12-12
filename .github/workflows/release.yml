@@ -157,6 +157,11 @@ jobs:
       - name: Build
         run: cross build --release --locked --target ${{ matrix.target }}
 
+      # These are the binaries that ship, so the flag from Cross.toml is
+      # checked on this build too, not only on the one the checks made.
+      - name: Check the flag AWS-LC was built with
+        run: .github/scripts/check-memcmp-flag.sh ${{ matrix.target }}
+
       - name: Package
         run: |
           set -euo pipefail
