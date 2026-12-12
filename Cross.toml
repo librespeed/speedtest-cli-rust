@@ -1,0 +1,8 @@
+# The musl images of cross carry GCC 9.2.0, which compiles a memcmp against a
+# constant that has a zero byte in it as a string comparison and so stops at
+# that byte (https://gcc.gnu.org/bugzilla/show_bug.cgi?id=95189). aws-lc-sys
+# refuses to build AWS-LC with such a compiler, but its check runs a program
+# and is skipped when cross-compiling. Without the builtin the compiler calls
+# the C library's memcmp, which compares all of it.
+[build.env]
+passthrough = ["CFLAGS=-fno-builtin-memcmp"]
