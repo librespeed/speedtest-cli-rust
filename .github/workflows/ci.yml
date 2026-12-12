@@ -202,6 +202,10 @@ jobs:
           key: ${{ matrix.target }}-${{ matrix.tls }}
       - run: cargo install cross@0.2.5 --locked
       - run: cross build --release --target ${{ matrix.target }} --no-default-features --features ${{ matrix.tls }}${{ matrix.tls == 'native-tls' && ',native-tls/vendored' || '' }}
+      # Cross.toml turns off a builtin the compiler in the musl images gets
+      # wrong, and a build that lost the flag still links and runs.
+      - if: matrix.tls == 'rustls-tls'
+        run: .github/scripts/check-memcmp-flag.sh ${{ matrix.target }}
       # A binary that links can still fail to start, so run it under the image's
       # QEMU runner. --help because cross keeps --version for itself, and without
       # network so that a dropped argument cannot start a real speed test.

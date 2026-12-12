@@ -1,8 +1,9 @@
 //! TLS backend selection.
 //!
-//! Two backends are available, because `ring`, the crypto provider behind
-//! rustls, has assembly only for x86, x86_64, aarch64 and arm. Elsewhere it
-//! runs portable C, which is slow on a core without crypto instructions.
+//! Two backends are available, because AWS-LC, the library behind the
+//! `aws-lc-rs` crypto provider of rustls, has assembly only for x86, x86_64,
+//! aarch64, arm and ppc64le. Elsewhere it runs portable C, which is slow on a
+//! core without crypto instructions.
 //! Platforms outside that set (notably the 32-bit PowerPC e500v2 in CZ.NIC
 //! Turris 1.x routers) can link against the system OpenSSL instead:
 //!
@@ -267,7 +268,7 @@ mod imp {
     }
 
     fn client_config(tls: &TlsSettings<'_>) -> anyhow::Result<rustls::ClientConfig> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
 
         // ALPN is left to hyper-rustls: `enable_all_versions()` offers h2 and
         // http/1.1, `enable_http1()` alone offers nothing.

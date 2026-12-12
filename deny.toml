@@ -36,11 +36,6 @@ allow = [
 ]
 confidence-threshold = 0.9
 
-[[licenses.clarify]]
-name = "ring"
-expression = "MIT AND ISC AND OpenSSL"
-license-files = [{ path = "LICENSE", hash = 0xbd0eed23 }]
-
 [bans]
 # Duplicate versions bloat a router binary. Warn rather than deny: a bump of a
 # single dependency legitimately produces one until the rest catch up.
