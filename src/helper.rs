@@ -41,7 +41,11 @@ const PING_COUNT: usize = 10;
 
 /// Everything the test needs that is not derived from the CLI struct directly.
 pub struct TestContext<'a> {
+    /// For the test servers, over `--http-version`.
     pub client: &'a HttpClient,
+    /// For telemetry, which goes over auto whatever `--http-version` says, as
+    /// the Go client sends it over its default protocols.
+    pub control: &'a HttpClient,
     pub telemetry: &'a TelemetryServer,
     pub family: IpFamily,
     pub source: Option<IpAddr>,
@@ -81,6 +85,11 @@ pub async fn do_speed_test(
     };
 
     for current_server in servers {
+        // The transfer workers start afresh on every server, so their
+        // connections to the server tested before are not kept open while
+        // this one is measured, whether those transfers worked or not.
+        ctx.client.forget_workers();
+
         let tlog = TelemetryLog::new();
         tlog.set_level(ctx.telemetry.get_level());
 
@@ -127,6 +136,7 @@ pub async fn do_speed_test(
             continue;
         }
 
+        write_ui!(out, "Protocol: {}\n", status.protocol);
         write_debug!(out, "Fetching IP info\n");
         let isp_info = match current_server
             .get_ip_info(out, ctx.client, &tlog, &cli.distance)
@@ -314,7 +324,7 @@ pub async fn do_speed_test(
             };
 
             match send_telemetry(
-                ctx.client,
+                ctx.control,
                 ctx.telemetry,
                 &isp_info,
                 download_value,
@@ -375,6 +385,7 @@ pub async fn do_speed_test(
                     version: t.version.clone(),
                     cipher: t.cipher.clone(),
                 }),
+                protocol: status.protocol.to_string(),
                 bytes_sent: bytes_written,
                 bytes_received: bytes_read,
                 ping: round2(ping),

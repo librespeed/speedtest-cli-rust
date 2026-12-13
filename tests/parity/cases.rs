@@ -11,7 +11,7 @@ use crate::compare::View;
 
 /// The commit of librespeed/speedtest-cli the expectations were recorded
 /// against. CI builds exactly this one; keep `.github/workflows/ci.yml` in step.
-pub const GO_COMMIT: &str = "0bf0ae364f11782e543a045b6604859a8d1b69db";
+pub const GO_COMMIT: &str = "8ff85efeb8e290101ac9e6959ad09ba03e15b8fe";
 
 /// Why a difference is there: the words of README.md that explain it, so a
 /// difference nobody documented cannot be declared.
@@ -35,7 +35,8 @@ pub enum Why {
     RarerUsageErrors,
     ListValueCause,
     ErrorCauses,
-    Http2Option,
+    NoHttp3,
+    Http1Default,
     HelpTypo,
     VersionUrl,
 }
@@ -62,7 +63,8 @@ impl Why {
             Why::RarerUsageErrors => "Rarer usage errors read differently",
             Why::ListValueCause => "A malformed or out-of-range `--server` or `--exclude` value",
             Why::ErrorCauses => "**Error causes use this client's libraries' words.**",
-            Why::Http2Option => "**HTTP/1.1 by default, HTTP/2 behind `--http2`.**",
+            Why::NoHttp3 => "**No HTTP/3 yet.**",
+            Why::Http1Default => "**HTTP/1.1 by default.**",
             Why::HelpTypo => "a typo corrected in `--telemetry-json`",
             Why::VersionUrl => "`--version` names this repository instead of the Go one",
         }
@@ -82,6 +84,16 @@ pub const UNEXERCISED: &[&str] = &[
     // off it. `http::request_tests::a_redirect_from_https_to_http_is_refused`
     // covers it against a TLS server of its own.
     "**A redirect may not leave https for http.**",
+    // The same three: Go's report differs only after a redirect that changes
+    // the protocol, from plain HTTP to h2 over TLS, say, the version only
+    // after a redirect to another host, and the fixture asks for no
+    // Authorization.
+    "**The report names what the probe ran over.**",
+    "**`--http-version` also holds after a redirect.**",
+    "**User information in a URL is not sent.**",
+    // Go never sends a request for 127.0.0.1 or localhost through a proxy,
+    // and every request of the fixture goes to one of them.
+    "**Proxy variables are not read.**",
     "**`--interface` works on macOS**",
     "**TLS verification is stricter.**",
     "**The process exits rather than returning from `main`.**",
@@ -93,8 +105,9 @@ pub const UNEXERCISED: &[&str] = &[
     // Needs ICMP and a server with an IPv6 address, which the runner may lack.
     // The tests of src/ping.rs cover the choice of the family.
     "**An IPv6 `--source` pings over ICMP.**",
-    // The pinned Go client does not look where an upload URL redirects, so
-    // no case here can set the two rules side by side.
+    // The two rules part for a default port written out against a redirect
+    // to https, which the plaintext fixture cannot serve, and for a host in
+    // another letter case, which no case here sets up.
     // `same_server_keeps_the_host_and_port_and_may_move_to_https` in
     // src/defs/server.rs covers this client's rule.
     "**An upload redirect is compared as a parsed URL.**",
@@ -233,6 +246,7 @@ fn no_transfer(name: &'static str, list: &'static str, args: &[&'static str]) ->
 pub fn matrix() -> Vec<Case> {
     let mut matrix = Vec::new();
     matrix.extend(reports());
+    matrix.extend(http_versions());
     matrix.extend(failures());
     matrix.extend(usage());
     matrix.extend(numbers());
@@ -274,6 +288,43 @@ fn reports() -> Vec<Case> {
             SERVERS,
             &["--duration", "0", "--server", "1", "--json"],
         ),
+    ]
+}
+
+/// `--http-version` against the fixture, which speaks HTTP/1.1 in plaintext.
+fn http_versions() -> Vec<Case> {
+    vec![
+        no_transfer("http_version_1_1", SERVERS, &["--json", "--debug", "--http-version", "1.1"]),
+        no_transfer("http_version_1", SERVERS, &["--json", "--http-version", "1"]),
+        no_transfer("http_version_auto", SERVERS, &["--json", "--http-version", "auto"]),
+        // HTTP/2 without asking, which the fixture answers as HTTP/1.1. Both
+        // clients give up on the probe. Whether the answer or the hang-up
+        // reaches them first decides their words, in Go about once in thirty
+        // runs.
+        no_transfer("http_version_2", SERVERS, &["--json", "--http-version", "2"])
+        .stderr(
+            &[Why::ErrorCauses],
+            &[
+                "Terminated due to error: Selected server Fixture Live (127.0.0.1) is not responding: Get \"http://127.0.0.1:<LIVE>/empty.php\": http2: *",
+            ],
+            &[
+                "Terminated due to error: Selected server Fixture Live (127.0.0.1) is not responding: client error (*): *",
+            ],
+        ),
+        // Go tries HTTP/3, which plain HTTP cannot carry. This client has
+        // none yet and says so before it starts.
+        no_transfer("http_version_3", SERVERS, &["--json", "--http-version", "3"])
+        .stderr(
+            &[Why::NoHttp3],
+            &[
+                "HTTP/3 to 127.0.0.1:<LIVE> failed: HTTP/3 requires https, try --secure",
+                "Terminated due to error: Selected server Fixture Live (127.0.0.1) is not responding: Get \"http://127.0.0.1:<LIVE>/empty.php\": HTTP/3 requires https, try --secure",
+            ],
+            &[
+                "Terminated due to error: this build has no HTTP/3 support, so --http-version 3 cannot be used",
+            ],
+        ),
+        listed("http_version_unknown", SERVERS, &["--http-version", "1.0", "--list"]),
     ]
 }
 
@@ -370,7 +421,7 @@ fn usage() -> Vec<Case> {
             &[
                 "error: unexpected value 'foo' for '--json' found; no more were expected",
                 "",
-                "Usage: librespeed-cli <--help|--version|--ipv4|--ipv6|--no-download|--no-upload|--no-icmp|--concurrent <CONCURRENT>|--bytes|--mebibytes|--distance <DISTANCE>|--share|--simple|--csv|--csv-delimiter <CSV_DELIMITER>|--csv-header|--json|--json-stream|--list|--server <SERVER>|--exclude <EXCLUDE>|--server-json <SERVER_JSON>|--local-json <LOCAL_JSON>|--source <SOURCE>|--interface <INTERFACE>|--timeout <TIMEOUT>|--duration <DURATION>|--chunks <CHUNKS>|--upload-size <UPLOAD_SIZE>|--secure|--insecure|--ca-cert <CA_CERT>|--skip-cert-verify|--no-pre-allocate|--debug|--telemetry-json <TELEMETRY_JSON>|--telemetry-level <TELEMETRY_LEVEL>|--telemetry-server <TELEMETRY_SERVER>|--telemetry-path <TELEMETRY_PATH>|--telemetry-share <TELEMETRY_SHARE>|--telemetry-extra <TELEMETRY_EXTRA>|--fwmark <FWMARK>|--http2>",
+                "Usage: librespeed-cli <--help|--version|--ipv4|--ipv6|--no-download|--no-upload|--no-icmp|--concurrent <CONCURRENT>|--bytes|--mebibytes|--distance <DISTANCE>|--share|--simple|--csv|--csv-delimiter <CSV_DELIMITER>|--csv-header|--json|--json-stream|--list|--server <SERVER>|--exclude <EXCLUDE>|--server-json <SERVER_JSON>|--local-json <LOCAL_JSON>|--source <SOURCE>|--interface <INTERFACE>|--timeout <TIMEOUT>|--duration <DURATION>|--chunks <CHUNKS>|--upload-size <UPLOAD_SIZE>|--secure|--insecure|--ca-cert <CA_CERT>|--skip-cert-verify|--no-pre-allocate|--debug|--telemetry-json <TELEMETRY_JSON>|--telemetry-level <TELEMETRY_LEVEL>|--telemetry-server <TELEMETRY_SERVER>|--telemetry-path <TELEMETRY_PATH>|--telemetry-share <TELEMETRY_SHARE>|--telemetry-extra <TELEMETRY_EXTRA>|--fwmark <FWMARK>|--http-version <VERSION>>",
                 "",
                 "For more information, try '--help'.",
             ],
@@ -698,6 +749,9 @@ fn files() -> Vec<Case> {
         listed("ca_cert_missing", SERVERS, &["--ca-cert", MISSING, "--list"]),
         // A server list is a file without a certificate.
         listed("ca_cert_no_certificate", SERVERS, &["--ca-cert", EMPTY, "--list"]),
+        // The bundle is read before --source and --http-version are.
+        listed("ca_cert_before_source", SERVERS, &["--ca-cert", EMPTY, "--source", "999.1.1.1", "--list"]),
+        listed("ca_cert_before_http_version", SERVERS, &["--ca-cert", EMPTY, "--http-version", "1.0", "--list"]),
         case("local_json_missing", &["--local-json", MISSING, "--no-icmp", "--list"]),
         case("local_json_dir", &["--local-json", "@FIX@", "--no-icmp", "--list"]),
         case("local_json_bad", &["--local-json", BAD, "--no-icmp", "--list"])
@@ -893,10 +947,10 @@ fn hostile() -> Vec<Case> {
         .stdout(
             &[Why::Sanitized],
             &[
-                "[{\"timestamp\":\"<TS>\",\"server\":{\"name\":\"Evil\\u001b[31mRed\u{9b}1m \u{202e}TXEN\u{202c} \u{e0041}\u{e0042}tag \u{61c}\u{ad}\u{180e} \\u0026 \\u003cb\\u003e \u{a0}nbsp\",\"url\":\"http://127.0.0.1:<HOSTILE>/\"},\"client\":{\"ip\":\"203.0.113.9\\u001b[2J\",\"hostname\":\"h\u{9b}31m.example\",\"city\":\"C\u{200b}ity\",\"region\":\"R\u{61c}egion\",\"country\":\"X\u{ad}X\",\"loc\":\"0,0\u{180e}\",\"org\":\"=Evil\u{e0041}ISP\",\"postal\":\"0\u{7f}\",\"timezone\":\"UTC\\u2028\"},\"bytes_sent\":<NUM>,\"bytes_received\":<NUM>,\"ping\":<NUM>,\"jitter\":<NUM>,\"upload\":<NUM>,\"download\":<NUM>,\"share\":\"\"}]",
+                "[{\"timestamp\":\"<TS>\",\"server\":{\"name\":\"Evil\\u001b[31mRed\u{9b}1m \u{202e}TXEN\u{202c} \u{e0041}\u{e0042}tag \u{61c}\u{ad}\u{180e} \\u0026 \\u003cb\\u003e \u{a0}nbsp\",\"url\":\"http://127.0.0.1:<HOSTILE>/\"},\"client\":{\"ip\":\"203.0.113.9\\u001b[2J\",\"hostname\":\"h\u{9b}31m.example\",\"city\":\"C\u{200b}ity\",\"region\":\"R\u{61c}egion\",\"country\":\"X\u{ad}X\",\"loc\":\"0,0\u{180e}\",\"org\":\"=Evil\u{e0041}ISP\",\"postal\":\"0\u{7f}\",\"timezone\":\"UTC\\u2028\"},\"bytes_sent\":<NUM>,\"bytes_received\":<NUM>,\"ping\":<NUM>,\"jitter\":<NUM>,\"upload\":<NUM>,\"download\":<NUM>,\"share\":\"\",\"protocol\":\"HTTP/1.1\"}]",
             ],
             &[
-                "[{\"timestamp\":\"<TS>\",\"server\":{\"name\":\"Evil[31mRed1m TXEN tag  \\u0026 \\u003cb\\u003e \u{a0}nbsp\",\"url\":\"http://127.0.0.1:<HOSTILE>/\"},\"client\":{\"ip\":\"203.0.113.9[2J\",\"hostname\":\"h31m.example\",\"city\":\"City\",\"region\":\"Region\",\"country\":\"XX\",\"loc\":\"0,0\",\"org\":\"=EvilISP\",\"postal\":\"0\",\"timezone\":\"UTC\"},\"bytes_sent\":<NUM>,\"bytes_received\":<NUM>,\"ping\":<NUM>,\"jitter\":<NUM>,\"upload\":<NUM>,\"download\":<NUM>,\"share\":\"\"}]",
+                "[{\"timestamp\":\"<TS>\",\"server\":{\"name\":\"Evil[31mRed1m TXEN tag  \\u0026 \\u003cb\\u003e \u{a0}nbsp\",\"url\":\"http://127.0.0.1:<HOSTILE>/\"},\"client\":{\"ip\":\"203.0.113.9[2J\",\"hostname\":\"h31m.example\",\"city\":\"City\",\"region\":\"Region\",\"country\":\"XX\",\"loc\":\"0,0\",\"org\":\"=EvilISP\",\"postal\":\"0\",\"timezone\":\"UTC\"},\"bytes_sent\":<NUM>,\"bytes_received\":<NUM>,\"ping\":<NUM>,\"jitter\":<NUM>,\"upload\":<NUM>,\"download\":<NUM>,\"share\":\"\",\"protocol\":\"HTTP/1.1\"}]",
             ],
         ),
         no_transfer("hostile_csv", HOSTILE, &["--csv"])
@@ -1009,7 +1063,9 @@ fn garbled() -> Vec<Case> {
         .stderr(
             &[Why::ErrorCauses],
             &[
-                "Terminated due to error: Selected server Stalled probe (127.0.0.1) is not responding: reading the ping response: context deadline exceeded (Client.Timeout or context cancellation while reading body)",
+                // Go words this timeout in three ways, depending on which of
+                // its parts notices it first.
+                "Terminated due to error: Selected server Stalled probe (127.0.0.1) is not responding: reading the ping response: *",
             ],
             &[
                 "Terminated due to error: Selected server Stalled probe (127.0.0.1) is not responding: reading the ping response: request timed out after 1s",
@@ -1049,7 +1105,6 @@ fn garbled() -> Vec<Case> {
             &[Why::TelemetryStatus],
             &[
                 "Error when sending telemetry data: server returned invalid response: <html><body>Internal Server Error</body></html>",
-                "",
             ],
             &[
                 "Error when sending telemetry data: telemetry server returned HTTP 500 Internal Server Error",
@@ -1063,13 +1118,14 @@ fn texts() -> Vec<Case> {
     vec![
         case("help", &["--help"]).view(View::HelpOptions)
         .stdout(
-            &[Why::HelpTypo, Why::Http2Option],
+            &[Why::HelpTypo, Why::Http1Default, Why::NoHttp3],
             &[
                 "--telemetry-json: Load telemetry server settings from a JSON file. This options overrides --telemetry-level, --telemetry-server, --telemetry-path, and --telemetry-share. Implies --share",
+                "--http-version (default auto): HTTP VERSION for test servers: 1.1, 2, 3, or auto to switch to HTTP/3 when advertised and fall back if it fails. HTTP/3 needs https (see --secure) and is not used through an HTTP(S)_PROXY",
             ],
             &[
                 "--telemetry-json: Load telemetry server settings from a JSON file. This option overrides --telemetry-level, --telemetry-server, --telemetry-path, and --telemetry-share. Implies --share",
-                "--http2: Allow HTTP/2 when the server offers it. Off by default: HTTP/2 carries every stream over one TCP connection, so --concurrent would no longer mean concurrent connections, which is what a speed test measures",
+                "--http-version (default 1.1): HTTP VERSION for test servers: 1.1, 2, or auto to use HTTP/2 where TLS negotiates it. HTTP/3 is not supported yet",
             ],
         ),
         case("version", &["--version"]).view(View::Version)

@@ -71,8 +71,8 @@ cargo build --release --no-default-features --features native-tls,http2
 ```
 
 HTTP/2 is the `http2` feature, on by default. `--no-default-features` drops it
-as well, so name it again if `--http2` is wanted. A build without it is smaller
-and refuses `--http2`.
+as well, so name it again if HTTP/2 is wanted. A build without it is smaller,
+stays on HTTP/1.1 under `--http-version auto` and refuses `--http-version 2`.
 
 The `rustls-tls` build compiles AWS-LC from the source its crate carries. If
 it finds an installed AWS-LC through `OPENSSL_DIR` or pkg-config, it links
@@ -134,8 +134,8 @@ filters.
 | Compared | Result |
 | --- | --- |
 | Reports and errors | Same: `--list`, `--csv-header`, `--simple`, `--csv`, `--json`, `--json-stream`, the `--debug` lines, usage errors, error lines and the exit status of a failed run |
-| `--help` | Every shared option reads the same apart from a typo corrected in `--telemetry-json` |
-| Only here | `--http2`, and `--version` names this repository instead of the Go one |
+| `--help` | Every shared option reads the same, apart from a typo corrected in `--telemetry-json`. `--http-version` has its own default and says what this client supports |
+| Only here | `--version` names this repository instead of the Go one |
 
 ## Differences from the Go implementation
 
@@ -156,8 +156,9 @@ deliberately different.
   telemetry reply whole. This client stops at 8 MiB for the first two and at
   64 KiB for the third. The cap bounds memory, not time, and `--timeout 0`
   leaves no time bound.
-- **A redirect may not leave https for http.** It is an error here. Go follows
-  it and only leaves out the Referer.
+- **A redirect may not leave https for http.** It is an error here. Without
+  `--secure`, Go follows it and leaves out the Referer, except in the upload
+  test.
 - **A request body is not sent on to another origin.** A 307 or 308 that would
   move the telemetry POST to another scheme, host or port is refused, because
   the POST carries the measurement, the client's address and its ISP. Go sends
@@ -165,17 +166,14 @@ deliberately different.
 - **A telemetry reply other than 2xx fails the upload.** The error names the
   HTTP status and no share link is printed. Go takes a share ID from any body
   with exactly one space in it, so a 500 reply can still yield a link.
+- **User information in a URL is not sent.** `user:pass@` is dropped from
+  every request. Go sends it as a Basic Authorization header.
 - **TLS verification is stricter.** rustls rejects a self-signed certificate
   that is both the leaf and its own trust anchor, even with `--ca-cert`.
   A normal private CA works, and `--skip-cert-verify` covers the other case.
 
 ### Behaviour
 
-- **HTTP/1.1 by default, HTTP/2 behind `--http2`.** HTTP/2 carries every stream
-  over one TCP connection, so `--concurrent` would stop meaning connections.
-  Go negotiates h2 whenever a server offers it. With `--http2` the flow-control
-  windows are raised to Go's values, 4 MiB per stream and 1 GiB per connection.
-  A build without the `http2` feature refuses the option.
 - **Scheme-less server URLs with a port work.** `example.com:8080/backend`
   becomes an `http://` URL. Go takes `example.com` for the scheme, and
   `127.0.0.1:8080/` makes it reject the whole list.
@@ -199,6 +197,27 @@ deliberately different.
 - **Error causes use this client's libraries' words.** The prefixes match Go,
   such as `Error when fetching server list:`. The cause after them, a refused
   connection or a JSON syntax error, reads differently.
+- **HTTP/1.1 by default.** `--http-version` starts at `1.1` for the test
+  servers, where Go starts at `auto`. Uploads to nginx over HTTP/2 measured
+  about 30 % slower on 500 Mbit/s and 1 Gbit/s links with 10 to 20 ms of
+  delay, in both clients. The server list and telemetry go over `auto`, as in
+  Go.
+- **No HTTP/3 yet.** `--http-version 3` is refused, `auto` stays on HTTP/2
+  and HTTP/1.1, and `--help` says so. Go switches to HTTP/3 where a server
+  advertises it.
+- **The report names what the probe ran over.** Its protocol and TLS come
+  from the connection that answered the probe. Go looks again after the
+  transfers, and if its listed host answered them over something else, it
+  prints `Protocol used by the test:` and reports that. Redirect answers count
+  there, so Go can report HTTP/1.1 without TLS for data that came over HTTP/2
+  and TLS.
+- **`--http-version` also holds after a redirect.** A redirect to another host
+  or port is followed over the version asked for. Go sends it over its
+  default, so under `--http-version 1.1` a test redirected elsewhere can run
+  over HTTP/2.
+- **Proxy variables are not read.** `HTTPS_PROXY`, `HTTP_PROXY` and
+  `NO_PROXY` change nothing, and every request goes straight to its server.
+  Go sends the requests through the proxy they name.
 - **A server URL's scheme keeps its case.** Go lowercases `HTTP://` when it
   parses the list. It also percent-encodes letters that are not ASCII, and it
   shows a missing address as `http:`, which is `http://` here.

@@ -12,7 +12,7 @@ use crate::cli::Cli;
 use crate::defs::{self, Server, TelemetryLog, TelemetryServer};
 use crate::helper::{self, TestContext};
 use crate::http::connector::resolve;
-use crate::http::{BindOptions, HttpClient, IpFamily, TlsSettings};
+use crate::http::{BindOptions, HttpClient, HttpVersion, IpFamily, TlsConfig, TlsSettings};
 use crate::output::Output;
 use crate::report;
 use crate::util::go_text;
@@ -80,10 +80,6 @@ pub async fn run(cli: &Cli) -> anyhow::Result<()> {
         }
     }
 
-    if cli.http2 && !cfg!(feature = "http2") {
-        anyhow::bail!("this build has no HTTP/2 support, so --http2 cannot be used");
-    }
-
     let delimiter = cli.csv_delimiter_byte()?;
 
     // If --csv-header is given, print the header and exit (same behavior as speedtest-cli).
@@ -124,6 +120,13 @@ pub async fn run(cli: &Cli) -> anyhow::Result<()> {
             anyhow::bail!(e);
         }
     }
+    // The bundle is parsed before --source and --http-version, as in the Go
+    // client. The system trust store is loaded with the first client, after
+    // them.
+    let tls = TlsConfig::new(&TlsSettings {
+        ca_cert: cli.ca_cert.as_deref(),
+        skip_verify: cli.skip_cert_verify,
+    })?;
 
     let family = match (cli.ipv4, cli.ipv6) {
         (true, _) => IpFamily::V4,
@@ -149,15 +152,26 @@ pub async fn run(cli: &Cli) -> anyhow::Result<()> {
         no_icmp = true;
     }
 
+    // Checked where the Go client checks it, as it builds its transport.
+    let version = HttpVersion::parse(&cli.http_version)?;
+    let timeout = Duration::from_secs(cli.timeout);
+    let concurrent = cli.concurrent as usize;
+    // --http-version is for the test servers. The server list and telemetry
+    // go over auto, as the Go client sends them over its default protocols.
+    let control = HttpClient::new(
+        bind.clone(),
+        &tls,
+        HttpVersion::Auto,
+        timeout,
+        concurrent,
+        &defs::user_agent(),
+    )?;
     let client = HttpClient::new(
         bind,
-        &TlsSettings {
-            ca_cert: cli.ca_cert.as_deref(),
-            skip_verify: cli.skip_cert_verify,
-            http2: cli.http2,
-        },
-        Duration::from_secs(cli.timeout),
-        cli.concurrent as usize,
+        &tls,
+        version,
+        timeout,
+        concurrent,
         &defs::user_agent(),
     )?;
 
@@ -170,7 +184,7 @@ pub async fn run(cli: &Cli) -> anyhow::Result<()> {
         ForceScheme::Nothing
     };
 
-    let servers = match load_servers(out, cli, &client, force_scheme).await {
+    let servers = match load_servers(out, cli, &control, force_scheme).await {
         Ok(servers) => servers,
         Err(e) => {
             write_error!(
@@ -205,6 +219,7 @@ pub async fn run(cli: &Cli) -> anyhow::Result<()> {
 
     let ctx = TestContext {
         client: &client,
+        control: &control,
         telemetry: &telemetry,
         family,
         source,

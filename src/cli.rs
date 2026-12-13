@@ -10,12 +10,22 @@ use clap::{ArgAction, Parser};
 /// client can carry out.
 const MAX_GO_SECONDS: u64 = i64::MAX as u64 / 1_000_000_000;
 
+/// The `--http-version` text, which says what this build supports.
+#[cfg(feature = "http2")]
+const HTTP_VERSION_HELP: &str = "HTTP VERSION for test servers: 1.1, 2, or auto to use HTTP/2 \
+                                 where TLS negotiates it. HTTP/3 is not supported yet";
+#[cfg(not(feature = "http2"))]
+const HTTP_VERSION_HELP: &str = "HTTP VERSION for test servers: 1.1, or auto, which stays on \
+                                 HTTP/1.1 because this build has no HTTP/2. HTTP/3 is not \
+                                 supported yet";
+
 // Negative numbers are let through to the value parsers, so `--duration -1` is
 // refused as out of range instead of being taken for an unknown option, and
 // `--server -1` (every server) works without the `=` form.
 //
-// The option texts are the Go client's, word for word. Where one ends in a
-// period it is given as `help`, because clap drops a doc comment's final period.
+// The option texts are the Go client's, word for word, apart from
+// `--http-version`. Where one ends in a period it is given as `help`, because
+// clap drops a doc comment's final period.
 #[derive(Parser, Debug)]
 #[command(
     name = "librespeed-cli",
@@ -224,13 +234,17 @@ pub struct Cli {
     #[arg(long, default_value_t = 0, help = "firewall mark to set on socket.")]
     pub fwmark: u32,
 
-    /// Allow HTTP/2 when the server offers it. Off by default: HTTP/2 carries
-    /// every stream over one TCP connection, so --concurrent would no longer
-    /// mean concurrent connections, which is what a speed test measures
-    // Hidden from --help in a build without the `http2` feature, where it is
-    // refused with an error that says why.
-    #[arg(long = "http2", hide = cfg!(not(feature = "http2")))]
-    pub http2: bool,
+    // Go's text names HTTP/3 and proxies, which this client does not have, so
+    // this one says what the build can do. Go's default is auto. A build
+    // without the `http2` feature refuses 2 with an error that says why, and
+    // 3 is refused the same way.
+    #[arg(
+        long = "http-version",
+        value_name = "VERSION",
+        default_value = "1.1",
+        help = HTTP_VERSION_HELP
+    )]
+    pub http_version: String,
 }
 
 impl Cli {

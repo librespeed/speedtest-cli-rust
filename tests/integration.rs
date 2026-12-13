@@ -384,6 +384,8 @@ fn json_report_has_the_expected_shape() {
     for key in ["timestamp", "ping", "jitter", "upload", "download", "share"] {
         assert!(report.get(key).is_some(), "missing key {key}");
     }
+    // The mock backend speaks HTTP/1.1 without TLS.
+    assert_eq!(report["protocol"], "HTTP/1.1");
     assert!(report["bytes_received"].as_u64().unwrap() > 0);
     assert!(report["bytes_sent"].as_u64().unwrap() > 0);
     assert!(report["download"].as_f64().unwrap() > 0.0);
@@ -1112,7 +1114,53 @@ fn a_ca_bundle_without_a_certificate_is_refused_unless_verification_is_off() {
     );
 }
 
-// clap's layout, the Go client's wording for every option.
+// The system trust store is loaded after the options are checked, so where it
+// is empty a bad option is still reported as such, as in the Go client. The
+// rustls build reads the store through rustls-native-certs, which takes only
+// SSL_CERT_FILE and SSL_CERT_DIR when either is set.
+#[cfg(feature = "rustls-tls")]
+#[test]
+fn a_bad_option_is_reported_before_an_empty_system_trust_store() {
+    let list = write_server_list("empty-trust-store", &[(1, "A", dead_url(), "empty.php")]);
+    let list = list.to_str().unwrap();
+    let empty = std::env::temp_dir().join(format!(
+        "librespeed-cli-test-empty-roots-{}.pem",
+        std::process::id()
+    ));
+    std::fs::write(&empty, "").unwrap();
+    let run_without_roots = |args: &[&str]| {
+        Command::new(BIN)
+            .env("SSL_CERT_FILE", &empty)
+            .env_remove("SSL_CERT_DIR")
+            .args(args)
+            .output()
+            .expect("run librespeed-cli")
+    };
+
+    let bad_option = run_without_roots(&["--http-version", "1.0", "--local-json", list, "--list"]);
+    let no_option = run_without_roots(&["--local-json", list, "--list"]);
+    let _ = std::fs::remove_file(&empty);
+    let _ = std::fs::remove_file(list);
+
+    let stderr = String::from_utf8_lossy(&bad_option.stderr);
+    assert_eq!(bad_option.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains(r#"unsupported HTTP version "1.0""#),
+        "{stderr}"
+    );
+
+    // The store is empty there indeed. Without one a rustls build stops
+    // before its first request, even one over plain HTTP, where Go needs the
+    // store only for a TLS handshake.
+    let stderr = String::from_utf8_lossy(&no_option.stderr);
+    assert_eq!(no_option.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("could not load any certificate from the system trust store"),
+        "{stderr}"
+    );
+}
+
+// clap's layout, the Go client's wording for every option but --http-version.
 #[test]
 fn help_carries_the_go_clients_option_texts() {
     let out = run(&["--help"]);
@@ -1136,20 +1184,53 @@ fn help_carries_the_go_clients_option_texts() {
     ] {
         assert!(flat.contains(text), "missing from --help: {text}\n{flat}");
     }
-    // The one option this port adds is documented too, where it is built in.
-    assert_eq!(flat.contains("--http2"), cfg!(feature = "http2"), "{flat}");
+    // --http-version took its place.
+    assert!(!flat.contains("--http2"), "{flat}");
+
+    // Go's text for --http-version promises HTTP/3 and proxies, so this one
+    // says what the build can do instead.
+    #[cfg(feature = "http2")]
+    let http_version = "HTTP VERSION for test servers: 1.1, 2, or auto to use HTTP/2 where TLS negotiates it. HTTP/3 is not supported yet";
+    #[cfg(not(feature = "http2"))]
+    let http_version = "HTTP VERSION for test servers: 1.1, or auto, which stays on HTTP/1.1 because this build has no HTTP/2. HTTP/3 is not supported yet";
+    assert!(flat.contains(http_version), "{flat}");
+    assert!(!flat.contains("when advertised"), "{flat}");
+}
+
+/// Runs with `--http-version` set to `value` and returns the error line.
+fn http_version_error(value: &str) -> String {
+    let out = run(&["--http-version", value, "--list"]);
+    assert_eq!(out.status.code(), Some(1));
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+// The Go client's error, before the server list is fetched.
+#[test]
+fn an_unknown_http_version_is_refused() {
+    let stderr = http_version_error("1.0");
+    assert!(
+        stderr.contains(r#"unsupported HTTP version "1.0", use one of auto, 1.1, 2, 3"#),
+        "{stderr}"
+    );
 }
 
 // A build without the `http2` feature has no h2 to offer, so it says so
 // instead of quietly running the test over HTTP/1.1.
 #[cfg(not(feature = "http2"))]
 #[test]
-fn http2_is_refused_where_it_is_not_built_in() {
-    let out = run(&["--http2", "--list"]);
-    assert_eq!(out.status.code(), Some(1));
-    let stderr = String::from_utf8_lossy(&out.stderr);
+fn http_version_2_is_refused_where_http2_is_not_built_in() {
+    let stderr = http_version_error("2");
     assert!(
-        stderr.contains("this build has no HTTP/2 support, so --http2 cannot be used"),
+        stderr.contains("this build has no HTTP/2 support, so --http-version 2 cannot be used"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn http_version_3_is_refused_without_http3_support() {
+    let stderr = http_version_error("3");
+    assert!(
+        stderr.contains("this build has no HTTP/3 support, so --http-version 3 cannot be used"),
         "{stderr}"
     );
 }
@@ -1208,7 +1289,7 @@ fn server_selection_logs_only_the_go_clients_lines() {
     assert_eq!(out.status.code(), Some(0));
     let stderr = String::from_utf8_lossy(&out.stderr);
     let expected = format!(
-        "Connection is not encrypted\nSkipping ICMP for server Mock select, will use HTTP ping\nPinging {} over TCP (IPv4)\nTesting against Mock select ({})\n",
+        "Connection is not encrypted\nSkipping ICMP for server Mock select, will use HTTP ping\nPinging {} over HTTP/1.1 (IPv4)\nTesting against Mock select ({})\n",
         backend.addr,
         backend.url()
     );
