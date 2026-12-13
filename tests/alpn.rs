@@ -1,6 +1,7 @@
 //! What the client offers in ALPN and which protocol it then speaks, against a
 //! TLS server in this process. The backend in integration.rs is plain HTTP/1.1,
-//! so this is where `--http2` and both TLS backends meet a real handshake.
+//! so this is where `--http-version` and both TLS backends meet a real
+//! handshake.
 
 use std::io::Read;
 use std::net::TcpListener;
@@ -136,11 +137,20 @@ fn first_connection(url: &str, log: &Log, extra: &[&str]) -> Seen {
     );
     std::fs::write(&list, json).unwrap();
 
+    let mut args = vec!["--local-json", list.to_str().unwrap()];
+    args.extend(extra);
+    let seen = first_seen(log, &args);
+    let _ = std::fs::remove_file(&list);
+    seen.expect("the client never sent anything over TLS")
+}
+
+/// Runs the client with `args` until the server has recorded a connection,
+/// stops it, and returns what the server saw on that first connection, if
+/// there was one.
+fn first_seen(log: &Log, args: &[&str]) -> Option<Seen> {
     let mut child = Command::new(BIN)
-        .arg("--local-json")
-        .arg(&list)
         .args(["--server", "1", "--no-icmp", "--skip-cert-verify"])
-        .args(extra)
+        .args(args)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -151,11 +161,9 @@ fn first_connection(url: &str, log: &Log, extra: &[&str]) -> Seen {
     }
     let _ = child.kill();
     let _ = child.wait();
-    let _ = std::fs::remove_file(&list);
 
     let mut seen = std::mem::take(&mut *log.lock().unwrap());
-    assert!(!seen.is_empty(), "the client never sent anything over TLS");
-    seen.remove(0)
+    (!seen.is_empty()).then(|| seen.remove(0))
 }
 
 /// The connection carries an HTTP/1.1 request line, such as `GET /getIP.php`.
@@ -168,12 +176,27 @@ fn assert_http1(conn: &Seen) {
     );
 }
 
+// HTTP/1.1 is the default.
 #[test]
-fn without_http2_the_client_offers_and_speaks_only_http1() {
-    let (url, log) = serve(&[b"h2", b"http/1.1"]);
-    let conn = first_connection(&url, &log, &[]);
+fn by_default_and_with_http1_the_client_offers_and_speaks_only_http1() {
+    for extra in [&[][..], &["--http-version", "1.1"]] {
+        let (url, log) = serve(&[b"h2", b"http/1.1"]);
+        let conn = first_connection(&url, &log, extra);
 
-    // Neither backend sends ALPN then, so the server cannot pick h2.
+        // Neither backend sends ALPN then, so the server cannot pick h2.
+        assert!(conn.offered.is_empty(), "{extra:?}: {conn:?}");
+        assert_eq!(conn.chosen, None, "{extra:?}: {conn:?}");
+        assert_http1(&conn);
+    }
+}
+
+// A build without HTTP/2 has nothing but HTTP/1.1 to offer, so auto is 1.1.
+#[cfg(not(feature = "http2"))]
+#[test]
+fn without_the_http2_feature_auto_offers_and_speaks_only_http1() {
+    let (url, log) = serve(&[b"h2", b"http/1.1"]);
+    let conn = first_connection(&url, &log, &["--http-version", "auto"]);
+
     assert!(conn.offered.is_empty(), "{conn:?}");
     assert_eq!(conn.chosen, None, "{conn:?}");
     assert_http1(&conn);
@@ -181,9 +204,9 @@ fn without_http2_the_client_offers_and_speaks_only_http1() {
 
 #[cfg(feature = "http2")]
 #[test]
-fn with_http2_the_client_offers_h2_first_and_speaks_it() {
+fn with_auto_the_client_offers_h2_first_and_speaks_it() {
     let (url, log) = serve(&[b"h2", b"http/1.1"]);
-    let conn = first_connection(&url, &log, &["--http2"]);
+    let conn = first_connection(&url, &log, &["--http-version", "auto"]);
 
     assert_eq!(
         conn.offered,
@@ -196,9 +219,9 @@ fn with_http2_the_client_offers_h2_first_and_speaks_it() {
 
 #[cfg(feature = "http2")]
 #[test]
-fn with_http2_a_server_that_picks_http1_gets_http1() {
+fn with_auto_a_server_that_picks_http1_gets_http1() {
     let (url, log) = serve(&[b"http/1.1"]);
-    let conn = first_connection(&url, &log, &["--http2"]);
+    let conn = first_connection(&url, &log, &["--http-version", "auto"]);
 
     assert_eq!(conn.chosen.as_deref(), Some(&b"http/1.1"[..]), "{conn:?}");
     assert_http1(&conn);
@@ -206,10 +229,54 @@ fn with_http2_a_server_that_picks_http1_gets_http1() {
 
 #[cfg(feature = "http2")]
 #[test]
-fn with_http2_a_server_without_alpn_gets_http1() {
+fn with_auto_a_server_without_alpn_gets_http1() {
     let (url, log) = serve(&[]);
-    let conn = first_connection(&url, &log, &["--http2"]);
+    let conn = first_connection(&url, &log, &["--http-version", "auto"]);
 
     assert_eq!(conn.chosen, None, "{conn:?}");
     assert_http1(&conn);
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn with_http2_the_client_offers_only_h2_and_speaks_it() {
+    let (url, log) = serve(&[b"h2", b"http/1.1"]);
+    let conn = first_connection(&url, &log, &["--http-version", "2"]);
+
+    assert_eq!(conn.offered, [b"h2".to_vec()], "{conn:?}");
+    assert_eq!(conn.chosen.as_deref(), Some(&b"h2"[..]), "{conn:?}");
+    assert_eq!(conn.first, H2_PREFACE, "{conn:?}");
+}
+
+// Only h2 was offered, but a server that agrees to no protocol gets HTTP/1.1,
+// as it does from the Go client.
+#[cfg(feature = "http2")]
+#[test]
+fn with_http2_a_server_without_alpn_gets_http1() {
+    let (url, log) = serve(&[]);
+    let conn = first_connection(&url, &log, &["--http-version", "2"]);
+
+    assert_eq!(conn.chosen, None, "{conn:?}");
+    assert_http1(&conn);
+}
+
+// The server list goes over auto whatever --http-version says, as the Go
+// client fetches it over its default protocols.
+#[cfg(feature = "http2")]
+#[test]
+fn the_server_list_is_fetched_over_auto_whatever_the_version() {
+    for extra in [&[][..], &["--http-version", "2"]] {
+        let (url, log) = serve(&[b"h2", b"http/1.1"]);
+        let list = format!("{url}servers.json");
+        let mut args = vec!["--server-json", list.as_str()];
+        args.extend(extra);
+        let conn = first_seen(&log, &args).expect("the client never sent anything over TLS");
+
+        assert_eq!(
+            conn.offered,
+            [b"h2".to_vec(), b"http/1.1".to_vec()],
+            "{extra:?}: {conn:?}"
+        );
+        assert_eq!(conn.first, H2_PREFACE, "{extra:?}: {conn:?}");
+    }
 }

@@ -191,8 +191,8 @@ impl Server {
     /// Also reports what this probe's connection negotiated. The transfer
     /// phases open further connections and a reconnect can land on a different
     /// address, so this describes the probe, not necessarily every connection
-    /// the run went on to use; the Go client reports the same thing from the
-    /// same place.
+    /// the run went on to use. The Go client looks again after the transfers,
+    /// which the README lists as a difference.
     pub async fn is_up(
         &self,
         out: Output,
@@ -252,6 +252,7 @@ impl Server {
                 }
                 ServerStatus {
                     redirected: facts.redirected,
+                    protocol: facts.protocol,
                     ..ServerStatus::of_answer(status, &body, body_error, facts.tls)
                 }
             }
@@ -319,7 +320,7 @@ impl Server {
         // usually share one connection, but a reconnect can land on a
         // different address -- a different family, even -- and reporting only
         // the first would describe a connection the later samples did not use.
-        let mut remotes: Vec<std::net::SocketAddr> = Vec::new();
+        let mut remotes: Vec<(std::net::SocketAddr, &'static str)> = Vec::new();
         for _ in 0..count {
             let start = Instant::now();
             // The reply is timing, not data: read it away rather than into
@@ -327,16 +328,19 @@ impl Server {
             let (_, facts) = client.get_drained(&url).await?;
             pings.push(start.elapsed().as_secs_f64() * 1000.0);
             if let Some(peer) = facts.peer {
-                if !remotes.contains(&peer) {
-                    remotes.push(peer);
+                if !remotes.iter().any(|(addr, _)| *addr == peer) {
+                    remotes.push((peer, facts.protocol));
                 }
             }
         }
 
-        for addr in &remotes {
+        // The HTTP version each address was first reached over. The Go client
+        // names the one its probe was answered over, usually on the same
+        // connection.
+        for (addr, protocol) in &remotes {
             write_debug!(
                 out,
-                "Pinging {addr} over TCP ({})\n",
+                "Pinging {addr} over {protocol} ({})\n",
                 if addr.is_ipv4() { "IPv4" } else { "IPv6" }
             );
         }
@@ -465,18 +469,22 @@ impl Server {
         counter.start();
         let spinner = self.start_transfer_spinner("Downloading...  ", opts, &counter);
 
-        let download = || {
+        // Each worker keeps to connections of its own, see
+        // `HttpClient::worker`.
+        let clients: Vec<HttpClient> = (0..opts.requests).map(|w| client.worker(w)).collect();
+        let download = |worker: usize| {
             download_once(
                 out,
-                client.clone(),
+                clients[worker].clone(),
                 url.clone(),
                 counter.clone(),
                 outcome.clone(),
+                worker,
             )
         };
-        let mut tasks: JoinSet<()> = JoinSet::new();
-        for _ in 0..opts.requests {
-            tasks.spawn(download());
+        let mut tasks: JoinSet<usize> = JoinSet::new();
+        for worker in 0..opts.requests {
+            tasks.spawn(download(worker));
             tokio::time::sleep(RAMP_UP_DELAY).await;
         }
 
@@ -502,8 +510,8 @@ impl Server {
                     // Every request is replaced. One that failed has paused
                     // first, so a refusing server is not asked as fast as it
                     // refuses.
-                    if res.is_ok() {
-                        tasks.spawn(download());
+                    if let Ok(worker) = res {
+                        tasks.spawn(download(worker));
                     }
                 }
             }
@@ -598,7 +606,9 @@ impl Server {
 
         let job = UploadJob {
             out,
-            client: client.clone(),
+            // Each worker keeps to connections of its own, see
+            // `HttpClient::worker`.
+            clients: (0..opts.requests).map(|w| client.worker(w)).collect(),
             url,
             payload,
             counter: counter.clone(),
@@ -801,6 +811,9 @@ pub struct ServerStatus {
     pub tls: Option<crate::http::TlsFacts>,
     /// Whether the probe was redirected before its answer.
     pub redirected: bool,
+    /// The HTTP version the probe was answered over, named as Go names it,
+    /// and empty without an answer.
+    pub protocol: &'static str,
 }
 
 impl ServerStatus {
@@ -814,6 +827,7 @@ impl ServerStatus {
             down_reason: Some(reason),
             tls: None,
             redirected: false,
+            protocol: "",
         }
     }
 
@@ -847,6 +861,7 @@ impl ServerStatus {
             tls: tls.filter(|_| complete_and_empty),
             // Set by the caller, which knows how the answer was reached.
             redirected: false,
+            protocol: "",
         }
     }
 }
@@ -928,16 +943,17 @@ impl std::fmt::Display for TimedOut {
 
 impl std::error::Error for TimedOut {}
 
-/// Downloads once, counting every byte received. A request that brings no
-/// test data is the phase's last failure, and it pauses before the phase
-/// replaces it.
+/// Downloads once for `worker`, counting every byte received, and returns
+/// the worker for its replacement. A request that brings no test data is the
+/// phase's last failure, and it pauses before the phase replaces it.
 async fn download_once(
     out: Output,
     client: HttpClient,
     url: Url,
     counter: Arc<BytesCounter>,
     outcome: Arc<Outcome>,
-) {
+    worker: usize,
+) -> usize {
     if let Err(e) = fetch(out, &client, &url, &counter, &outcome).await {
         write_debug!(
             out,
@@ -947,6 +963,7 @@ async fn download_once(
         outcome.fail(e);
         tokio::time::sleep(RETRY_DELAY).await;
     }
+    worker
 }
 
 /// Makes one download request. An error means it brought no test data: the
@@ -1007,7 +1024,8 @@ async fn fetch(
 #[derive(Clone)]
 struct UploadJob {
     out: Output,
-    client: HttpClient,
+    /// The client of each worker.
+    clients: Arc<[HttpClient]>,
     url: Url,
     payload: Option<Bytes>,
     counter: Arc<BytesCounter>,
@@ -1025,12 +1043,13 @@ async fn upload_once(job: UploadJob, worker: usize) -> usize {
     let sent = Arc::new(SentBytes::new(job.counter.clone(), size));
     *job.running[worker].lock().unwrap() = Some(sent.clone());
 
-    let deadline = stream_deadline(&job.client);
+    let client = &job.clients[worker];
+    let deadline = stream_deadline(client);
     let body = RequestBody::Stream(BodyExt::boxed(UploadBody::new(
         job.payload.clone(),
         sent.clone(),
     )));
-    let result = send_upload(&job.client, deadline, &job.url, body).await;
+    let result = send_upload(client, deadline, &job.url, body).await;
 
     // A request that was not accepted has still carried data when it had
     // been sending for a while, however it ended: at the timeout or on a
@@ -1683,6 +1702,7 @@ mod transfer_tests {
             url.clone(),
             counter.clone(),
             outcome.clone(),
+            0,
         )
         .await;
         assert!(
@@ -1703,7 +1723,7 @@ mod transfer_tests {
     fn upload_job(client: HttpClient, url: Url, payload: Option<Bytes>) -> UploadJob {
         UploadJob {
             out: Output::default(),
-            client,
+            clients: Arc::from([client]),
             url,
             payload,
             counter: Arc::new(BytesCounter::new()),
@@ -1715,11 +1735,12 @@ mod transfer_tests {
     fn client_with_timeout(timeout: Duration) -> HttpClient {
         HttpClient::new(
             BindOptions::default(),
-            &TlsSettings {
+            &crate::http::TlsConfig::new(&TlsSettings {
                 ca_cert: None,
                 skip_verify: false,
-                http2: false,
-            },
+            })
+            .unwrap(),
+            crate::http::HttpVersion::Http1,
             timeout,
             3,
             "test",
@@ -1772,6 +1793,73 @@ mod transfer_tests {
             ping_url: "empty.php".into(),
             ..Default::default()
         }
+    }
+
+    /// Accepts connections and counts them but never answers, so every
+    /// connection a client opens stays open and busy. Returns the address it
+    /// listens on, the count and how many the client has closed.
+    #[cfg(feature = "http2")]
+    async fn silent_server() -> (std::net::SocketAddr, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let closed = Arc::new(AtomicUsize::new(0));
+        let (count, gone) = (accepted.clone(), closed.clone());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                let gone = gone.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 16384];
+                    while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}
+                    gone.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+        });
+        (addr, accepted, closed)
+    }
+
+    /// Under HTTP/2 every worker gets a connection of its own, and keeps it
+    /// from the download to the upload, as in the Go client. One pool shared
+    /// by all of them would carry every stream over a single connection.
+    /// The next server starts with new ones.
+    #[cfg(feature = "http2")]
+    #[tokio::test]
+    async fn every_worker_has_its_own_http2_connection_for_a_server() {
+        let client = HttpClient::new(
+            BindOptions::default(),
+            &crate::http::TlsConfig::new(&TlsSettings {
+                ca_cert: None,
+                skip_verify: false,
+            })
+            .unwrap(),
+            crate::http::HttpVersion::Http2,
+            Duration::from_secs(5),
+            3,
+            "test",
+        )
+        .unwrap();
+        let opts = opts(Duration::from_millis(300));
+
+        let (addr, accepted, closed) = silent_server().await;
+        let server = server_at(addr);
+
+        let _ = server.download(&client, &TelemetryLog::new(), &opts).await;
+        assert_eq!(accepted.load(Ordering::SeqCst), opts.requests, "download");
+
+        let _ = server.upload(&client, &TelemetryLog::new(), &opts).await;
+        assert_eq!(accepted.load(Ordering::SeqCst), opts.requests, "upload");
+        assert_eq!(closed.load(Ordering::SeqCst), 0, "closed before the end");
+
+        // The next server's workers start afresh, and these connections go.
+        client.forget_workers();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while closed.load(Ordering::SeqCst) < opts.requests && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(closed.load(Ordering::SeqCst), opts.requests, "left open");
     }
 
     /// A phase must run for its whole window even when every stream dies at
@@ -1965,6 +2053,7 @@ mod transfer_tests {
             url.clone(),
             Arc::new(BytesCounter::new()),
             outcome.clone(),
+            0,
         )
         .await;
         assert!(!outcome.succeeded(), "download");
@@ -1999,6 +2088,7 @@ mod transfer_tests {
             url.clone(),
             Arc::new(BytesCounter::new()),
             outcome.clone(),
+            0,
         )
         .await;
         assert!(!outcome.succeeded(), "download");
@@ -2132,9 +2222,11 @@ mod transfer_tests {
         for ceiling in [false, true] {
             let taken = Arc::new(AtomicUsize::new(0));
             let meter = Arc::new(crate::http::WriteMeter::new());
-            let client = crate::http::client_builder(1, false).build::<_, crate::http::ReqBody>(
-                MeteredConnector::new(Connect(taken.clone()), meter.clone()),
-            );
+            let client = crate::http::client_builder(1, crate::http::HttpVersion::Http1)
+                .build::<_, crate::http::ReqBody>(MeteredConnector::new(
+                Connect(taken.clone()),
+                meter.clone(),
+            ));
             let mut counter = BytesCounter::new();
             if ceiling {
                 counter.set_wire(meter.clone());
@@ -2616,11 +2708,12 @@ mod upload_target_tests {
     fn client() -> HttpClient {
         HttpClient::new(
             BindOptions::default(),
-            &TlsSettings {
+            &crate::http::TlsConfig::new(&TlsSettings {
                 ca_cert: None,
                 skip_verify: false,
-                http2: false,
-            },
+            })
+            .unwrap(),
+            crate::http::HttpVersion::Http1,
             Duration::from_secs(5),
             3,
             "test",

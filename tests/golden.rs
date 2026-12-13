@@ -186,6 +186,7 @@ struct ReportIn {
     download: String,
     share: String,
     tls: Option<[String; 2]>,
+    protocol: String,
 }
 
 #[derive(Deserialize)]
@@ -235,6 +236,7 @@ impl From<ReportIn> for JSONReport {
             download: unbits(&r.download),
             share: r.share,
             tls: r.tls.map(|[version, cipher]| TLSReport { version, cipher }),
+            protocol: r.protocol,
         }
     }
 }
