@@ -24,6 +24,21 @@ pub use connector::{BindOptions, IpFamily};
 pub use meter::{MeteredConnector, WriteMeter};
 pub use tls::{TlsFacts, TlsSettings};
 
+/// The URI a request to `url` goes to, without the URL's user information.
+/// HTTP/1.1 would leave it out anyway, but HTTP/2 would send it in the
+/// `:authority` pseudo-header, where a server refuses it. Go turns it into an
+/// Authorization header instead. Here it is not sent at all.
+fn request_uri(url: &Url) -> anyhow::Result<Uri> {
+    let mut url = url.clone();
+    // Both fail only for a URL that cannot have user information, which
+    // then has none to remove.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.as_str()
+        .parse()
+        .with_context(|| format!("invalid URL: {url}"))
+}
+
 /// What the transport negotiated for a request, read back off its response.
 ///
 /// hyper copies a connection's extras onto every response served over it, so
@@ -368,10 +383,7 @@ impl HttpClient {
             if !matches!(url.scheme(), "http" | "https") {
                 bail!("unsupported protocol scheme {:?}", url.scheme());
             }
-            let uri: Uri = url
-                .as_str()
-                .parse()
-                .with_context(|| format!("invalid URL: {url}"))?;
+            let uri = request_uri(&url)?;
 
             let mut builder = Request::builder().method(method.clone()).uri(uri);
             builder = builder.header(USER_AGENT, self.user_agent.clone());
@@ -1078,6 +1090,26 @@ mod request_tests {
 
         assert_eq!(got, StatusCode::OK);
         assert_eq!(requests(&log)[0].authorization, None);
+    }
+
+    /// HTTP/2 sends the authority of the URI as it is, so the user
+    /// information must be gone from the URI itself, not only from what
+    /// HTTP/1.1 writes.
+    #[test]
+    fn a_request_uri_carries_no_user_information() {
+        for url in [
+            "https://user:secret@example.com:8443/path?q=1",
+            "https://user@example.com:8443/path?q=1",
+            "https://:secret@example.com:8443/path?q=1",
+        ] {
+            let uri = request_uri(&Url::parse(url).unwrap()).unwrap();
+
+            assert_eq!(
+                uri.to_string(),
+                "https://example.com:8443/path?q=1",
+                "{url}"
+            );
+        }
     }
 
     /// Every way of naming another origin is refused before anything is sent
