@@ -335,11 +335,17 @@ pub struct JSONReport {
     /// otherwise identical runs can differ several-fold for a reason the
     /// numbers alone do not show.
     ///
-    /// Read from the backend probe, as the Go client reads it: the transfer
-    /// phases open further connections, which a server is free to negotiate
-    /// differently.
+    /// Read from the backend probe. The transfer phases open further
+    /// connections, which a server is free to negotiate differently. The Go
+    /// client looks again after the transfers, which the README lists as a
+    /// difference.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls: Option<TLSReport>,
+
+    /// The HTTP version the probe was answered over, named as Go names it:
+    /// HTTP/1.1, HTTP/2.0 or HTTP/3.0.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub protocol: String,
 }
 
 /// The negotiated TLS parameters a measurement ran over.

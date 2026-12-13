@@ -365,11 +365,23 @@ where
 #[derive(Clone, Debug)]
 pub struct BoundConnector {
     opts: BindOptions,
+    plain_h2: bool,
 }
 
 impl BoundConnector {
     pub fn new(opts: BindOptions) -> Self {
-        Self { opts }
+        Self {
+            opts,
+            plain_h2: false,
+        }
+    }
+
+    /// Speak HTTP/2 without asking on connections to `http` URLs, as Go's
+    /// unencrypted HTTP/2 does. Over TLS it is left to ALPN, so a server
+    /// that agrees on no protocol still gets HTTP/1.1.
+    pub fn with_plain_h2(mut self, plain_h2: bool) -> Self {
+        self.plain_h2 = plain_h2;
+        self
     }
 }
 
@@ -387,11 +399,18 @@ pub struct PeerAddr(pub SocketAddr);
 pub struct TrackedStream {
     inner: TokioIo<TcpStream>,
     peer: SocketAddr,
+    /// HTTP/2 without asking, see `BoundConnector::with_plain_h2`.
+    h2: bool,
 }
 
 impl Connection for TrackedStream {
     fn connected(&self) -> Connected {
-        Connected::new().extra(PeerAddr(self.peer))
+        let connected = Connected::new().extra(PeerAddr(self.peer));
+        if self.h2 {
+            connected.negotiated_h2()
+        } else {
+            connected
+        }
     }
 }
 
@@ -446,6 +465,9 @@ impl tower_service::Service<Uri> for BoundConnector {
 
     fn call(&mut self, dst: Uri) -> Self::Future {
         let opts = self.opts.clone();
+        // The TLS connectors ask for their TCP stream with the https URL, so
+        // this marks plain connections only.
+        let h2 = self.plain_h2 && dst.scheme_str() == Some("http");
         Box::pin(async move {
             let host = dst
                 .host()
@@ -464,6 +486,7 @@ impl tower_service::Service<Uri> for BoundConnector {
             Ok(TrackedStream {
                 inner: TokioIo::new(stream),
                 peer,
+                h2,
             })
         })
     }

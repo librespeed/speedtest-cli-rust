@@ -12,6 +12,7 @@
 //! ```
 
 use crate::http::connector::{BindOptions, BoundConnector};
+use crate::http::HttpVersion;
 
 /// What a connection's TLS handshake settled on.
 ///
@@ -32,8 +33,6 @@ pub struct TlsSettings<'a> {
     pub ca_cert: Option<&'a std::path::Path>,
     /// Accept any certificate (`--skip-cert-verify`).
     pub skip_verify: bool,
-    /// Offer h2 in ALPN alongside http/1.1 (`--http2`).
-    pub http2: bool,
 }
 
 /// Splits a PEM bundle into its individual certificates.
@@ -63,7 +62,7 @@ mod imp {
 
     use anyhow::{bail, Context as _};
 
-    use super::{BindOptions, BoundConnector, TlsSettings};
+    use super::{plain_h2, BindOptions, BoundConnector, HttpVersion, TlsSettings};
 
     use std::future::Future;
     use std::pin::Pin;
@@ -271,7 +270,8 @@ mod imp {
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
 
         // ALPN is left to hyper-rustls: `enable_all_versions()` offers h2 and
-        // http/1.1, `enable_http1()` alone offers nothing.
+        // http/1.1 for auto, `enable_http2()` offers h2 alone for 2, and
+        // `enable_http1()` offers nothing.
         if tls.skip_verify {
             // Say so rather than ignoring the bundle in silence: a run that
             // named a CA file and verified nothing looks like a run that
@@ -318,26 +318,68 @@ mod imp {
             .with_no_client_auth())
     }
 
-    pub fn build(bind: BindOptions, tls: &TlsSettings<'_>) -> anyhow::Result<Connector> {
-        let builder = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_tls_config(client_config(tls)?)
-            .https_or_http();
+    /// The trust settings, read once for every connector built from them.
+    pub struct Config {
+        /// Built at once where `--ca-cert` or `--skip-cert-verify` says what
+        /// to trust, and with the first connector where the system trust
+        /// store does. The Go client reads the bundle before it checks
+        /// `--source` and `--http-version`, and the system store only for
+        /// a TLS handshake, so a bad option is reported before a missing
+        /// store.
+        config: std::sync::OnceLock<rustls::ClientConfig>,
+    }
 
-        // ALPN decides the protocol, so h2 is only reachable when offered here.
-        #[cfg(feature = "http2")]
-        if tls.http2 {
-            return Ok(ReportingConnector(
-                builder
-                    .enable_all_versions()
-                    .wrap_connector(BoundConnector::new(bind)),
-            ));
+    impl Config {
+        pub fn new(tls: &TlsSettings<'_>) -> anyhow::Result<Self> {
+            let config = std::sync::OnceLock::new();
+            if tls.skip_verify || tls.ca_cert.is_some() {
+                let _ = config.set(client_config(tls)?);
+            }
+            Ok(Self { config })
         }
 
-        Ok(ReportingConnector(
-            builder
-                .enable_http1()
-                .wrap_connector(BoundConnector::new(bind)),
-        ))
+        fn client_config(&self) -> anyhow::Result<rustls::ClientConfig> {
+            if let Some(config) = self.config.get() {
+                return Ok(config.clone());
+            }
+            let system = client_config(&TlsSettings {
+                ca_cert: None,
+                skip_verify: false,
+            })?;
+            Ok(self.config.get_or_init(|| system).clone())
+        }
+
+        pub fn connector(
+            &self,
+            bind: BindOptions,
+            version: HttpVersion,
+        ) -> anyhow::Result<Connector> {
+            let builder = hyper_rustls::HttpsConnectorBuilder::new()
+                .with_tls_config(self.client_config()?)
+                .https_or_http();
+            let bound = BoundConnector::new(bind).with_plain_h2(plain_h2(version));
+
+            // ALPN decides the protocol over TLS, so h2 is reachable only
+            // where it is offered here.
+            #[cfg(feature = "http2")]
+            match version {
+                HttpVersion::Auto => {
+                    return Ok(ReportingConnector(
+                        builder.enable_all_versions().wrap_connector(bound),
+                    ))
+                }
+                HttpVersion::Http2 => {
+                    return Ok(ReportingConnector(
+                        builder.enable_http2().wrap_connector(bound),
+                    ))
+                }
+                HttpVersion::Http1 => {}
+            }
+
+            Ok(ReportingConnector(
+                builder.enable_http1().wrap_connector(bound),
+            ))
+        }
     }
 }
 
@@ -345,7 +387,7 @@ mod imp {
 mod imp {
     use anyhow::{bail, Context as _};
 
-    use super::{split_pem, BindOptions, BoundConnector, TlsSettings};
+    use super::{plain_h2, split_pem, BindOptions, BoundConnector, HttpVersion, TlsSettings};
 
     pub type Connector = hyper_tls::HttpsConnector<BoundConnector>;
 
@@ -355,56 +397,100 @@ mod imp {
     // session to ask directly. A run over this backend therefore reports
     // whether the connection was encrypted, but not with what.
 
-    pub fn build(bind: BindOptions, tls: &TlsSettings<'_>) -> anyhow::Result<Connector> {
-        let mut builder = native_tls::TlsConnector::builder();
+    /// The trust settings, read once for every connector built from them.
+    pub struct Config {
+        skip_verify: bool,
+        /// The `--ca-cert` bundle, which replaces the system trust store.
+        roots: Option<Vec<native_tls::Certificate>>,
+    }
 
-        if tls.skip_verify {
-            builder.danger_accept_invalid_certs(true);
-            builder.danger_accept_invalid_hostnames(true);
+    impl Config {
+        pub fn new(tls: &TlsSettings<'_>) -> anyhow::Result<Self> {
+            let roots = match tls.ca_cert {
+                // As in the rustls build, the bundle is named and not parsed, so
+                // one without a certificate is no error here, as in the Go client.
+                Some(path) if tls.skip_verify => {
+                    crate::write_error!(
+                        "--skip-cert-verify overrides --ca-cert: {} is not used\n",
+                        path.display()
+                    );
+                    None
+                }
+                Some(path) => {
+                    let pem = std::fs::read(path).with_context(|| {
+                        format!("cannot read CA certificate bundle {}", path.display())
+                    })?;
+                    let certs = split_pem(&pem);
+                    if certs.is_empty() {
+                        bail!("no usable PEM certificate found in {}", path.display());
+                    }
+                    let certs = certs
+                        .iter()
+                        .map(|cert| native_tls::Certificate::from_pem(cert))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Some(certs)
+                }
+                None => None,
+            };
+            Ok(Self {
+                skip_verify: tls.skip_verify,
+                roots,
+            })
         }
 
-        match tls.ca_cert {
-            // As in the rustls build, the bundle is named and not parsed, so
-            // one without a certificate is no error here, as in the Go client.
-            Some(path) if tls.skip_verify => {
-                crate::write_error!(
-                    "--skip-cert-verify overrides --ca-cert: {} is not used\n",
-                    path.display()
-                );
+        pub fn connector(
+            &self,
+            bind: BindOptions,
+            version: HttpVersion,
+        ) -> anyhow::Result<Connector> {
+            let mut builder = native_tls::TlsConnector::builder();
+
+            if self.skip_verify {
+                builder.danger_accept_invalid_certs(true);
+                builder.danger_accept_invalid_hostnames(true);
             }
-            Some(path) => {
-                let pem = std::fs::read(path).with_context(|| {
-                    format!("cannot read CA certificate bundle {}", path.display())
-                })?;
-                let certs = split_pem(&pem);
-                if certs.is_empty() {
-                    bail!("no usable PEM certificate found in {}", path.display());
-                }
-                for cert in certs {
-                    builder.add_root_certificate(native_tls::Certificate::from_pem(&cert)?);
+
+            if let Some(roots) = &self.roots {
+                for cert in roots {
+                    builder.add_root_certificate(cert.clone());
                 }
                 // `--ca-cert` replaces the system trust store, as it does in the Go version.
                 builder.disable_built_in_roots(true);
             }
-            None => {}
-        }
 
-        if cfg!(feature = "http2") && tls.http2 {
-            builder.request_alpns(&["h2", "http/1.1"]);
-        }
+            // ALPN decides the protocol over TLS, so h2 is reachable only
+            // where it is offered here.
+            if cfg!(feature = "http2") {
+                match version {
+                    HttpVersion::Auto => {
+                        builder.request_alpns(&["h2", "http/1.1"]);
+                    }
+                    HttpVersion::Http2 => {
+                        builder.request_alpns(&["h2"]);
+                    }
+                    HttpVersion::Http1 => {}
+                }
+            }
 
-        let connector = builder.build().context("cannot initialise TLS")?;
-        let mut https = hyper_tls::HttpsConnector::from((
-            BoundConnector::new(bind),
-            tokio_native_tls::TlsConnector::from(connector),
-        ));
-        // Plain HTTP backends must keep working.
-        https.https_only(false);
-        Ok(https)
+            let connector = builder.build().context("cannot initialise TLS")?;
+            let mut https = hyper_tls::HttpsConnector::from((
+                BoundConnector::new(bind).with_plain_h2(plain_h2(version)),
+                tokio_native_tls::TlsConnector::from(connector),
+            ));
+            // Plain HTTP backends must keep working.
+            https.https_only(false);
+            Ok(https)
+        }
     }
+}
+
+/// Whether plain connections speak HTTP/2 without asking. Never in a build
+/// without the `http2` feature, where hyper has no HTTP/2 to speak.
+fn plain_h2(version: HttpVersion) -> bool {
+    cfg!(feature = "http2") && version == HttpVersion::Http2
 }
 
 #[cfg(not(any(feature = "rustls-tls", feature = "native-tls")))]
 compile_error!("enable exactly one TLS backend: `rustls-tls` (default) or `native-tls`");
 
-pub use imp::{build, Connector};
+pub use imp::{Config, Connector};
