@@ -22,7 +22,76 @@ use url::Url;
 
 pub use connector::{BindOptions, IpFamily};
 pub use meter::{MeteredConnector, WriteMeter};
-pub use tls::{TlsFacts, TlsSettings};
+pub use tls::{Config as TlsConfig, TlsFacts, TlsSettings};
+
+/// The HTTP version the test servers are reached over (`--http-version`).
+///
+/// The server list and telemetry are not test servers. They always go over
+/// `Auto`, as the Go client sends them over its default transport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HttpVersion {
+    /// HTTP/2 where TLS negotiates it, HTTP/1.1 otherwise.
+    Auto,
+    /// HTTP/1.1 only.
+    Http1,
+    /// HTTP/2 only, as Go's transport does once it is limited to HTTP/2: the
+    /// only protocol offered over TLS, and spoken without asking over plain
+    /// HTTP. A TLS server that agrees on no protocol gets HTTP/1.1, as in Go.
+    Http2,
+}
+
+impl HttpVersion {
+    /// Reads the value of `--http-version`, refusing one this build cannot
+    /// speak with a reason rather than with the list of values.
+    pub fn parse(value: &str) -> anyhow::Result<Self> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "1" | "1.1" => Ok(Self::Http1),
+            "2" if cfg!(feature = "http2") => Ok(Self::Http2),
+            "2" => bail!("this build has no HTTP/2 support, so --http-version 2 cannot be used"),
+            "3" => bail!("this build has no HTTP/3 support, so --http-version 3 cannot be used"),
+            _ => bail!(
+                "unsupported HTTP version {}, use one of auto, 1.1, 2, 3",
+                crate::quote::GoQuote(value.as_bytes())
+            ),
+        }
+    }
+
+    /// Whether h2 can be spoken. A build without the `http2` feature has no
+    /// HTTP/2 to offer, and `Auto` falls back to HTTP/1.1 there.
+    #[cfg(feature = "http2")]
+    fn has_h2(self) -> bool {
+        matches!(self, Self::Auto | Self::Http2)
+    }
+}
+
+/// The URI a request to `url` goes to, without the URL's user information.
+/// HTTP/1.1 would leave it out anyway, but HTTP/2 would send it in the
+/// `:authority` pseudo-header, where a server refuses it. Go turns it into an
+/// Authorization header instead. Here it is not sent at all.
+fn request_uri(url: &Url) -> anyhow::Result<Uri> {
+    let mut url = url.clone();
+    // Both fail only for a URL that cannot have user information, which
+    // then has none to remove.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.as_str()
+        .parse()
+        .with_context(|| format!("invalid URL: {url}"))
+}
+
+/// Names a response's HTTP version as Go's `Response.Proto` does, which is
+/// what the report and the output carry.
+fn proto_name(version: http::Version) -> &'static str {
+    match version {
+        http::Version::HTTP_09 => "HTTP/0.9",
+        http::Version::HTTP_10 => "HTTP/1.0",
+        http::Version::HTTP_11 => "HTTP/1.1",
+        http::Version::HTTP_2 => "HTTP/2.0",
+        http::Version::HTTP_3 => "HTTP/3.0",
+        _ => "HTTP",
+    }
+}
 
 /// What the transport negotiated for a request, read back off its response.
 ///
@@ -33,6 +102,8 @@ pub use tls::{TlsFacts, TlsSettings};
 pub struct ConnectionFacts {
     /// The address the request reached.
     pub peer: Option<std::net::SocketAddr>,
+    /// The HTTP version of the answer, named as Go names it.
+    pub protocol: &'static str,
     /// What the TLS handshake settled on, absent over plain HTTP and on a
     /// TLS backend that does not report it.
     pub tls: Option<TlsFacts>,
@@ -44,6 +115,7 @@ impl ConnectionFacts {
     fn of<B>(resp: &Response<B>) -> Self {
         Self {
             peer: resp.extensions().get::<connector::PeerAddr>().map(|p| p.0),
+            protocol: proto_name(resp.version()),
             tls: resp.extensions().get::<TlsFacts>().cloned(),
             redirected: resp.extensions().get::<Redirected>().is_some(),
         }
@@ -215,22 +287,28 @@ pub struct Prefix {
 /// ceiling in `meter` bounds the same error without bounding the buffers.
 pub(crate) fn client_builder(
     concurrent: usize,
-    http2: bool,
+    version: HttpVersion,
 ) -> hyper_util::client::legacy::Builder {
-    // Keep enough connections alive for every concurrent stream, matching the
-    // Go version's MaxIdleConnsPerHost/MaxConnsPerHost tuning.
+    // Room for every concurrent stream, as in the Go version's
+    // MaxIdleConnsPerHost/MaxConnsPerHost tuning. The clients of the transfer
+    // workers are built from this builder too, one per worker (see
+    // `HttpClient::worker`).
     let mut builder = Client::builder(TokioExecutor::new());
     builder.pool_max_idle_per_host(concurrent + 2);
 
     #[cfg(feature = "http2")]
-    if http2 {
+    if version.has_h2() {
+        // Which connection speaks h2 is the connector's to say: TLS reports
+        // what ALPN agreed on, and a plain connection under `Http2` says h2
+        // itself.
         builder
             .http2_initial_stream_window_size(H2_STREAM_WINDOW)
             .http2_initial_connection_window_size(H2_CONNECTION_WINDOW);
     }
-    // A build without the `http2` feature refuses --http2 before it gets here.
+    // A build without the `http2` feature has only HTTP/1.1, and refuses
+    // `--http-version 2` before it gets here.
     #[cfg(not(feature = "http2"))]
-    let _ = http2;
+    let _ = version;
     builder
 }
 
@@ -238,6 +316,12 @@ pub(crate) fn client_builder(
 #[derive(Clone)]
 pub struct HttpClient {
     inner: Client<MeteredConnector<tls::Connector>, ReqBody>,
+    /// What the clients of the workers are built from.
+    builder: hyper_util::client::legacy::Builder,
+    connector: MeteredConnector<tls::Connector>,
+    /// The clients of the transfer workers, by worker, made on first use and
+    /// kept until `forget_workers`. See `worker`.
+    workers: Arc<std::sync::Mutex<Vec<HttpClient>>>,
     /// What this client's connections have written, which the upload total is
     /// not allowed past; see `meter`.
     wire: Arc<WriteMeter>,
@@ -248,21 +332,57 @@ pub struct HttpClient {
 impl HttpClient {
     pub fn new(
         bind: BindOptions,
-        tls_settings: &TlsSettings<'_>,
+        tls: &tls::Config,
+        version: HttpVersion,
         timeout: Duration,
         concurrent: usize,
         user_agent: &str,
     ) -> anyhow::Result<Self> {
         let wire = Arc::new(WriteMeter::new());
-        let https = MeteredConnector::new(tls::build(bind, tls_settings)?, wire.clone());
-        let inner = client_builder(concurrent, tls_settings.http2).build(https);
+        let connector = MeteredConnector::new(tls.connector(bind, version)?, wire.clone());
+        let builder = client_builder(concurrent, version);
 
         Ok(Self {
-            inner,
+            inner: builder.build(connector.clone()),
+            builder,
+            connector,
+            workers: Arc::default(),
             wire,
             timeout,
             user_agent: HeaderValue::from_str(user_agent)?,
         })
+    }
+
+    /// The client of transfer worker `worker`, which opens connections of its
+    /// own. HTTP/2 would otherwise carry the streams of every worker over one
+    /// TCP connection with one congestion window, where HTTP/1.1 opens one
+    /// per stream. It is kept until `forget_workers`, so under HTTP/2 the
+    /// upload goes on over the connections the download opened. HTTP/1.1
+    /// closes a connection whose transfer was cut off, so there the upload
+    /// opens new ones. The Go client keeps a transport per worker for both
+    /// reasons. What the connections write still goes to the same meter.
+    pub fn worker(&self, worker: usize) -> Self {
+        let mut workers = self.workers.lock().unwrap();
+        while workers.len() <= worker {
+            workers.push(Self {
+                inner: self.builder.build(self.connector.clone()),
+                builder: self.builder.clone(),
+                connector: self.connector.clone(),
+                workers: Arc::default(),
+                wire: self.wire.clone(),
+                timeout: self.timeout,
+                user_agent: self.user_agent.clone(),
+            });
+        }
+        workers[worker].clone()
+    }
+
+    /// Drops the clients of the workers, and their connections with them once
+    /// no transfer holds one. HTTP/2 keeps a connection open after a phase
+    /// ends, and the pools have no idle timeout, so each worker would
+    /// otherwise keep one to every server of the run.
+    pub fn forget_workers(&self) {
+        self.workers.lock().unwrap().clear();
     }
 
     /// What this client's connections have written so far.
@@ -328,12 +448,12 @@ impl HttpClient {
     /// - A URL that is neither http nor https is an error, whether the request
     ///   starts at it or a redirect leads to it.
     ///
-    /// All of that is what Go's `http.Client` does. Where this differs: a
-    /// redirect from https to http is an error, where Go follows it and only
-    /// leaves the Referer out; a 307 or 308 that would send a
-    /// [`RequestBody::Bytes`] to another origin (scheme, host or port) is an
-    /// error, where Go sends the body on; and no Referer is added to the
-    /// redirected request.
+    /// All of that is what Go's `http.Client` does. Where this differs:
+    /// - A redirect from https to http is an error. Without `--secure`, Go
+    ///   follows it and leaves the Referer out, except in the upload test.
+    /// - A 307 or 308 that would send a [`RequestBody::Bytes`] to another
+    ///   origin (scheme, host or port) is an error, where Go sends the body on.
+    /// - No Referer is added to the redirected request.
     pub async fn request(
         &self,
         method: Method,
@@ -368,10 +488,7 @@ impl HttpClient {
             if !matches!(url.scheme(), "http" | "https") {
                 bail!("unsupported protocol scheme {:?}", url.scheme());
             }
-            let uri: Uri = url
-                .as_str()
-                .parse()
-                .with_context(|| format!("invalid URL: {url}"))?;
+            let uri = request_uri(&url)?;
 
             let mut builder = Request::builder().method(method.clone()).uri(uri);
             builder = builder.header(USER_AGENT, self.user_agent.clone());
@@ -418,7 +535,8 @@ impl HttpClient {
             // Never let a redirect drop TLS. Whoever asked for https asked for
             // it for the whole exchange, and a server that answers one with a
             // Location on http would put the rest of it on the wire in clear.
-            // Go follows the downgrade, leaving out only the Referer.
+            // Without --secure, Go follows it without the Referer, except in
+            // the upload test.
             if url.scheme() == "https" && next.scheme() == "http" {
                 bail!("refusing to follow a redirect from https to http");
             }
@@ -757,11 +875,12 @@ mod request_tests {
     fn client(timeout: Duration) -> HttpClient {
         HttpClient::new(
             BindOptions::default(),
-            &TlsSettings {
+            &crate::http::TlsConfig::new(&TlsSettings {
                 ca_cert: None,
                 skip_verify: true,
-                http2: false,
-            },
+            })
+            .unwrap(),
+            crate::http::HttpVersion::Http1,
             timeout,
             1,
             "test",
@@ -1078,6 +1197,39 @@ mod request_tests {
 
         assert_eq!(got, StatusCode::OK);
         assert_eq!(requests(&log)[0].authorization, None);
+    }
+
+    /// HTTP/2 sends the authority of the URI as it is, so the user
+    /// information must be gone from the URI itself, not only from what
+    /// HTTP/1.1 writes.
+    #[test]
+    fn a_request_uri_carries_no_user_information() {
+        for url in [
+            "https://user:secret@example.com:8443/path?q=1",
+            "https://user@example.com:8443/path?q=1",
+            "https://:secret@example.com:8443/path?q=1",
+        ] {
+            let uri = request_uri(&Url::parse(url).unwrap()).unwrap();
+
+            assert_eq!(
+                uri.to_string(),
+                "https://example.com:8443/path?q=1",
+                "{url}"
+            );
+        }
+    }
+
+    /// The values the Go client takes, spelled exactly as it takes them.
+    #[test]
+    fn http_versions_are_read_as_the_go_client_reads_them() {
+        assert_eq!(HttpVersion::parse("auto").unwrap(), HttpVersion::Auto);
+        assert_eq!(HttpVersion::parse("1.1").unwrap(), HttpVersion::Http1);
+        assert_eq!(HttpVersion::parse("1").unwrap(), HttpVersion::Http1);
+        #[cfg(feature = "http2")]
+        assert_eq!(HttpVersion::parse("2").unwrap(), HttpVersion::Http2);
+        for refused in ["3", "1.0", "2.0", "AUTO", "", " 1.1"] {
+            assert!(HttpVersion::parse(refused).is_err(), "{refused:?}");
+        }
     }
 
     /// Every way of naming another origin is refused before anything is sent
@@ -1495,8 +1647,8 @@ mod request_tests {
 
     /// A request made over https stays there: the redirect to http is an
     /// error and the plaintext server is never reached, whether the downgrade
-    /// is the first hop or comes after one that kept the scheme. Go follows
-    /// it, leaving out only the Referer.
+    /// is the first hop or comes after one that kept the scheme. Without
+    /// `--secure`, Go follows it, except in the upload test.
     #[cfg(feature = "rustls-tls")]
     #[tokio::test]
     async fn a_redirect_from_https_to_http_is_refused() {

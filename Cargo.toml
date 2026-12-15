@@ -58,8 +58,9 @@ rustls-tls = [
 # what OpenWrt packaging uses: it depends on the libopenssl package instead of
 # carrying a TLS library of its own.
 native-tls = ["dep:hyper-tls", "dep:native-tls", "dep:tokio-native-tls"]
-# HTTP/2 behind --http2. Without it the option is refused and h2 is not
-# compiled in, which is what a size-constrained build such as OpenWrt's wants.
+# HTTP/2 for --http-version auto and 2. Without it auto stays on HTTP/1.1, 2
+# is refused and h2 is not compiled in, which is what a size-constrained build
+# such as OpenWrt's wants.
 http2 = ["hyper/http2", "hyper-util/http2", "hyper-rustls?/http2"]
 
 [dependencies]
@@ -117,6 +118,9 @@ time = { version = "0.3", default-features = false, features = ["std"] }
 # dependency tree through url, so this adds no crate, only a direct edge.
 icu_properties = "2.2"
 serde_json = "1"
+# The cleartext HTTP/2 server in tests/h2c.rs. Already in Cargo.lock through
+# hyper's http2 feature, and built for the tests of every feature set.
+h2 = "0.4"
 # The TLS server in tests/alpn.rs, so ALPN is checked with either backend.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 # Paused clock for the connection racing tests.

@@ -45,6 +45,8 @@ type JSONReport struct {
 	Download      float64    `json:"download"`
 	Share         string     `json:"share"`
 	TLS           *TLSReport `json:"tls,omitempty"`
+
+	Protocol string `json:"protocol,omitempty"` // HTTP/1.1, HTTP/2.0 or HTTP/3.0
 }
 
 // TLSReport is report.TLSReport.
@@ -114,6 +116,7 @@ type reportIn struct {
 	Download      string     `json:"download"`
 	Share         string     `json:"share"`
 	TLS           *[2]string `json:"tls"`
+	Protocol      string     `json:"protocol"`
 }
 
 type progressIn struct {
@@ -157,6 +160,7 @@ func (r reportIn) report() JSONReport {
 		Upload:        unbits(r.Upload),
 		Download:      unbits(r.Download),
 		Share:         r.Share,
+		Protocol:      r.Protocol,
 	}
 	if r.TLS != nil {
 		rep.TLS = &TLSReport{Version: r.TLS[0], Cipher: r.TLS[1]}
@@ -423,7 +427,8 @@ func cases() []caseIn {
 		BytesSent: 1038090240, BytesReceived: 428146688,
 		Ping: bits(6.36), Jitter: bits(0.82), Upload: bits(553.97),
 		Download: bits(228.39), Share: "https://librespeed.org/results/?id=abc",
-		TLS: &[2]string{"TLS 1.3", "TLS_AES_128_GCM_SHA256"},
+		TLS:      &[2]string{"TLS 1.3", "TLS_AES_128_GCM_SHA256"},
+		Protocol: "HTTP/2.0",
 	}
 
 	var out []caseIn
@@ -435,6 +440,7 @@ func cases() []caseIn {
 	// Over plain HTTP there is no tls member; a readme appears only when set.
 	plain := typical
 	plain.TLS = nil
+	plain.Protocol = "HTTP/1.1"
 	plain.URL = "http://speedtest.cesnet.cz/backend/"
 	out = append(out, caseIn{Reports: []reportIn{plain}})
 	readme := typical
