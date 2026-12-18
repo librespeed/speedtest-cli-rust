@@ -1,9 +1,11 @@
 //! Core data types shared by the speed test.
 
 pub mod bytes_counter;
+pub mod ran_over;
 pub mod server;
 pub mod telemetry;
 
+pub use ran_over::RanOver;
 pub use server::Server;
 pub use telemetry::{TelemetryExtra, TelemetryLog, TelemetryServer};
 
