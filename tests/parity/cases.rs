@@ -34,8 +34,8 @@ pub enum Why {
     RarerUsageErrors,
     ListValueCause,
     ErrorCauses,
-    NoHttp3,
     Http1Default,
+    NoProxy,
     HelpTypo,
     VersionUrl,
 }
@@ -61,8 +61,8 @@ impl Why {
             Why::RarerUsageErrors => "Rarer usage errors read differently",
             Why::ListValueCause => "A malformed or out-of-range `--server` or `--exclude` value",
             Why::ErrorCauses => "**Error causes use this client's libraries' words.**",
-            Why::NoHttp3 => "**No HTTP/3 yet.**",
             Why::Http1Default => "**HTTP/1.1 by default.**",
+            Why::NoProxy => "**Proxy variables are not read.**",
             Why::HelpTypo => "a typo corrected in `--telemetry-json`",
             Why::VersionUrl => "`--version` names this repository instead of the Go one",
         }
@@ -82,16 +82,17 @@ pub const UNEXERCISED: &[&str] = &[
     // off it. `http::request_tests::a_redirect_from_https_to_http_is_refused`
     // covers it against a TLS server of its own.
     "**A redirect may not leave https for http.**",
-    // The same three: Go's report differs only after a redirect that changes
-    // the protocol, from plain HTTP to h2 over TLS, say, the version only
-    // after a redirect to another host, and the fixture asks for no
-    // Authorization.
-    "**The report names what the probe ran over.**",
+    // The same two: the version differs only after a redirect to another
+    // host, and the fixture asks for no Authorization.
     "**`--http-version` also holds after a redirect.**",
     "**User information in a URL is not sent.**",
-    // Go never sends a request for 127.0.0.1 or localhost through a proxy,
-    // and every request of the fixture goes to one of them.
-    "**Proxy variables are not read.**",
+    // HTTP/3 needs TLS, which the fixture does not speak, and the parity test
+    // runs the default build, which has HTTP/3. tests/h3.rs covers these
+    // against a QUIC server of its own.
+    "**HTTP/3 only in builds with `http3`.**",
+    "**No TLS in the report over HTTP/3.**",
+    // It takes a slow link, which the fixture does not shape.
+    "**A slow uplink can read higher over HTTP/3.**",
     "**`--interface` works on macOS**",
     "**TLS verification is stricter.**",
     "**The process exits rather than returning from `main`.**",
@@ -301,17 +302,16 @@ fn http_versions() -> Vec<Case> {
                 "Terminated due to error: Selected server Fixture Live (127.0.0.1) is not responding: client error (*): *",
             ],
         ),
-        // Go tries HTTP/3, which plain HTTP cannot carry. This client has
-        // none yet and says so before it starts.
+        // HTTP/3, which plain HTTP cannot carry. Both clients say so in the
+        // same words, and the error that ends the run names no URL here.
         no_transfer("http_version_3", SERVERS, &["--json", "--http-version", "3"])
         .stderr(
-            &[Why::NoHttp3],
+            &[Why::ErrorCauses],
             &[
-                "HTTP/3 to 127.0.0.1:<LIVE> failed: HTTP/3 requires https, try --secure",
                 "Terminated due to error: Selected server Fixture Live (127.0.0.1) is not responding: Get \"http://127.0.0.1:<LIVE>/empty.php\": HTTP/3 requires https, try --secure",
             ],
             &[
-                "Terminated due to error: this build has no HTTP/3 support, so --http-version 3 cannot be used",
+                "Terminated due to error: Selected server Fixture Live (127.0.0.1) is not responding: HTTP/3 requires https, try --secure",
             ],
         ),
         listed("http_version_unknown", SERVERS, &["--http-version", "1.0", "--list"]),
@@ -1040,14 +1040,14 @@ fn texts() -> Vec<Case> {
     vec![
         case("help", &["--help"]).view(View::HelpOptions)
         .stdout(
-            &[Why::HelpTypo, Why::Http1Default, Why::NoHttp3],
+            &[Why::HelpTypo, Why::Http1Default, Why::NoProxy],
             &[
                 "--telemetry-json: Load telemetry server settings from a JSON file. This options overrides --telemetry-level, --telemetry-server, --telemetry-path, and --telemetry-share. Implies --share",
                 "--http-version (default auto): HTTP VERSION for test servers: 1.1, 2, 3, or auto to switch to HTTP/3 when advertised and fall back if it fails. HTTP/3 needs https (see --secure) and is not used through an HTTP(S)_PROXY",
             ],
             &[
                 "--telemetry-json: Load telemetry server settings from a JSON file. This option overrides --telemetry-level, --telemetry-server, --telemetry-path, and --telemetry-share. Implies --share",
-                "--http-version (default 1.1): HTTP VERSION for test servers: 1.1, 2, or auto to use HTTP/2 where TLS negotiates it. HTTP/3 is not supported yet",
+                "--http-version (default 1.1): HTTP VERSION for test servers: 1.1, 2, 3, or auto to switch to HTTP/3 when advertised and fall back if it fails. HTTP/3 needs https (see --secure)",
             ],
         ),
         case("version", &["--version"]).view(View::Version)

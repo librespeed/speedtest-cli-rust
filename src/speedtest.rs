@@ -156,7 +156,8 @@ pub async fn run(cli: &Cli) -> anyhow::Result<()> {
     let timeout = Duration::from_secs(cli.timeout);
     let concurrent = cli.concurrent as usize;
     // --http-version is for the test servers. The server list and telemetry
-    // go over auto, as the Go client sends them over its default protocols.
+    // go over auto on TCP, as the Go client sends them over its default
+    // protocols, never over HTTP/3.
     let control = HttpClient::new(
         bind.clone(),
         &tls,
@@ -166,13 +167,14 @@ pub async fn run(cli: &Cli) -> anyhow::Result<()> {
         &defs::user_agent(),
     )?;
     let client = HttpClient::new(
-        bind,
+        bind.clone(),
         &tls,
         version,
         timeout,
         concurrent,
         &defs::user_agent(),
-    )?;
+    )?
+    .for_test_servers(bind, &tls, out)?;
 
     // No scheme is forced by default; --secure forces https, --insecure forces http.
     let force_scheme = if cli.secure {

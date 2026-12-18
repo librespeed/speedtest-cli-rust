@@ -14,8 +14,8 @@ use url::Url;
 
 use crate::defs::bytes_counter::{random_data, BytesCounter};
 use crate::defs::telemetry::TelemetryLog;
-use crate::defs::GetIPResult;
-use crate::http::{Body, HttpClient, IpFamily, RequestBody};
+use crate::defs::{GetIPResult, RanOver};
+use crate::http::{Body, ConnectionFacts, ConnectionTrace, HttpClient, IpFamily, RequestBody};
 use crate::output::Output;
 use crate::ping::{compute_jitter, icmp_rtts, resolve_host};
 use crate::quote::GoQuote;
@@ -79,6 +79,9 @@ pub struct TransferOptions {
     /// the POST of its upload and not the GET of the probe is not asked, so
     /// its upload gets the redirect as its answer and fails.
     pub probe_redirected: bool,
+    /// The HTTP version the probe was answered with. Uploads the server never
+    /// answers are taken to have it.
+    pub probe_protocol: &'static str,
 }
 
 impl Server {
@@ -127,8 +130,8 @@ impl Server {
     /// Also reports what this probe's connection negotiated. The transfer
     /// phases open further connections and a reconnect can land on a different
     /// address, so this describes the probe, not necessarily every connection
-    /// the run went on to use. The Go client looks again after the transfers,
-    /// which the README lists as a difference.
+    /// the run went on to use. What the transfers ran over they return
+    /// themselves, see `RanOver`.
     pub async fn is_up(
         &self,
         out: Output,
@@ -166,15 +169,17 @@ impl Server {
                 // result, and under TLS 1.3 the server picks it from the set
                 // offered, so two runs can differ several-fold for a reason
                 // the numbers alone do not show.
-                match (&facts.tls, url.scheme()) {
-                    (Some(t), _) => {
-                        write_debug!(out, "Negotiated {} with {}\n", t.version, t.cipher)
-                    }
-                    (None, "https") => write_debug!(
+                match &facts.tls {
+                    Some(t) => write_debug!(out, "Negotiated {} with {}\n", t.version, t.cipher),
+                    None if facts.protocol == "HTTP/3.0" => write_debug!(
+                        out,
+                        "Connection is encrypted with TLS 1.3, but quinn does not report the cipher\n"
+                    ),
+                    None if facts.encrypted => write_debug!(
                         out,
                         "Connection is encrypted, but this TLS backend does not report with what\n"
                     ),
-                    (None, _) => write_debug!(out, "Connection is not encrypted\n"),
+                    None => write_debug!(out, "Connection is not encrypted\n"),
                 }
 
                 // A body that broke off is quoted too, with what it got, as
@@ -262,7 +267,12 @@ impl Server {
             // The reply is timing, not data: read it away rather than into
             // memory, as the Go client does.
             let (_, facts) = client.get_drained(&url).await?;
-            pings.push(start.elapsed().as_secs_f64() * 1000.0);
+            let ping = start.elapsed().as_secs_f64() * 1000.0;
+            // A ping that gave up on HTTP/3 carries the wait before that,
+            // which is no latency. The first one is discarded below.
+            if pings.is_empty() || !facts.fell_back {
+                pings.push(ping);
+            }
             if let Some(peer) = facts.peer {
                 if !remotes.iter().any(|(addr, _)| *addr == peer) {
                     remotes.push((peer, facts.protocol));
@@ -379,8 +389,8 @@ impl Server {
         Ok((avg(&rtts), compute_jitter(&rtts)))
     }
 
-    /// Runs the download test, returning the average rate in Mbps and the total
-    /// number of bytes received.
+    /// Runs the download test, returning the average rate in Mbps, the total
+    /// number of bytes received and what they ran over.
     ///
     /// A phase in which no request was answered with data is an error, not a
     /// result of 0 Mbps: the last failure, or that nothing was answered.
@@ -389,7 +399,7 @@ impl Server {
         client: &HttpClient,
         tlog: &TelemetryLog,
         opts: &TransferOptions,
-    ) -> anyhow::Result<(f64, u64)> {
+    ) -> anyhow::Result<(f64, u64, RanOver)> {
         let t = Instant::now();
         let out = opts.out;
 
@@ -462,7 +472,8 @@ impl Server {
         // No request answered with data is not a result of 0 Mbps. Without an
         // error either, they were all still waiting when the test ended.
         let result = if outcome.succeeded() {
-            Ok((counter.avg_mbps(), counter.total()))
+            let ran_over = outcome.ran_over.lock().unwrap().clone();
+            Ok((counter.avg_mbps(), counter.total(), ran_over))
         } else {
             Err(outcome.failure().unwrap_or_else(|| {
                 anyhow::anyhow!("no download request was answered before the test ended")
@@ -480,8 +491,8 @@ impl Server {
         result
     }
 
-    /// Runs the upload test, returning the average rate in Mbps and the total
-    /// number of bytes sent.
+    /// Runs the upload test, returning the average rate in Mbps, the total
+    /// number of bytes sent and what they ran over.
     ///
     /// A phase in which no request was accepted is an error where the server
     /// refused one, or where no request without an answer had been sending
@@ -493,7 +504,7 @@ impl Server {
         client: &HttpClient,
         tlog: &TelemetryLog,
         opts: &TransferOptions,
-    ) -> anyhow::Result<(f64, u64)> {
+    ) -> anyhow::Result<(f64, u64, RanOver)> {
         let t = Instant::now();
         let out = opts.out;
 
@@ -503,8 +514,9 @@ impl Server {
         // comes before the wire is metered, so that what the lookup writes
         // does not raise the ceiling on the upload total.
         let mut url = url_join_path(&self.get_url()?, &self.upload_url);
+        let mut version = opts.probe_protocol;
         if opts.probe_redirected {
-            url = match upload_target(out, client, &url).await {
+            url = match upload_target(out, client, &url, &mut version).await {
                 Ok(url) => url,
                 Err(e) => {
                     write_debug!(
@@ -549,6 +561,8 @@ impl Server {
             payload,
             counter: counter.clone(),
             outcome: Arc::new(Outcome::default()),
+            unanswered: Arc::default(),
+            version: Arc::new(Mutex::new(version)),
             running: (0..opts.requests).map(|_| Mutex::new(None)).collect(),
         };
 
@@ -610,8 +624,9 @@ impl Server {
         // payload. It is told apart only where the payload was handed over at
         // once.
         let outcome = &job.outcome;
+        let measured = || (counter.avg_mbps(), counter.total(), job.ran_over());
         let result = if outcome.succeeded() {
-            Ok((counter.avg_mbps(), counter.total()))
+            Ok(measured())
         } else if let Some(e) = outcome.refusal() {
             Err(e)
         } else if !outcome.carried() {
@@ -619,7 +634,7 @@ impl Server {
                 anyhow::anyhow!("no upload request was answered before the test ended")
             }))
         } else {
-            Ok((counter.avg_mbps(), counter.total()))
+            Ok(measured())
         };
         if let Some(spinner) = spinner {
             let line = match result {
@@ -830,6 +845,8 @@ struct Outcome {
     refused_with: Mutex<Option<anyhow::Error>>,
     /// The last other failure.
     failed_with: Mutex<Option<anyhow::Error>>,
+    /// What the answered requests whose data counts ran over.
+    ran_over: Mutex<RanOver>,
 }
 
 impl Outcome {
@@ -915,6 +932,7 @@ async fn fetch(
     let resp = send_request(client, deadline, Method::GET, url, RequestBody::Empty).await?;
     // an error page is not test data, so it is not counted
     let resp = refusal("download", resp, deadline).await?;
+    let facts = ConnectionFacts::of(&resp);
 
     let mut received = 0u64;
     let read = async {
@@ -925,7 +943,11 @@ async fn fetch(
                     // Noted with the first data and not at the end of the
                     // body, because the phase aborts the requests still
                     // reading when its window closes.
-                    outcome.succeed();
+                    if received == 0 {
+                        outcome.succeed();
+                        let mut ran_over = outcome.ran_over.lock().unwrap();
+                        ran_over.add(&facts, Instant::now());
+                    }
                     received += data.len() as u64;
                     counter.add(data.len() as u64);
                 }
@@ -966,9 +988,56 @@ struct UploadJob {
     payload: Option<Bytes>,
     counter: Arc<BytesCounter>,
     outcome: Arc<Outcome>,
+    /// What the requests without an answer whose data counts ran over.
+    unanswered: Arc<Mutex<RanOver>>,
+    /// The HTTP version the server last answered with, or the one it answered
+    /// the probe with as long as it has not.
+    version: Arc<Mutex<&'static str>>,
     /// What the request of each worker has sent, so that the phase can still
     /// ask after aborting them.
     running: Arc<[Mutex<Option<Arc<SentBytes>>>]>,
+}
+
+impl UploadJob {
+    /// What the data that counts ran over. Only an answer tells HTTP/1.0 from
+    /// HTTP/1.1, so the requests without one are taken to have the version of
+    /// the last answer.
+    fn ran_over(&self) -> RanOver {
+        let mut unanswered = self.unanswered.lock().unwrap().clone();
+        if *self.version.lock().unwrap() == "HTTP/1.0" {
+            unanswered = unanswered.as_http_10();
+        }
+        let mut ran_over = self.outcome.ran_over.lock().unwrap().clone();
+        ran_over.merge(unanswered);
+        ran_over
+    }
+}
+
+/// Notes what an upload ran over when it is done with, which the end of the
+/// phase can bring at any point.
+struct Noted<'a> {
+    job: &'a UploadJob,
+    sent: Arc<SentBytes>,
+    trace: ConnectionTrace,
+    /// What the answer came over, once there is one.
+    answer: Option<ConnectionFacts>,
+}
+
+impl Drop for Noted<'_> {
+    fn drop(&mut self) {
+        if let Some(answer) = &self.answer {
+            *self.job.version.lock().unwrap() = answer.protocol;
+        }
+        let Some(since) = self.sent.counted() else {
+            return;
+        };
+        if let Some(answer) = &self.answer {
+            let mut ran_over = self.job.outcome.ran_over.lock().unwrap();
+            ran_over.add(answer, since);
+        } else if let Some(facts) = self.trace.facts() {
+            self.job.unanswered.lock().unwrap().add(&facts, since);
+        }
+    }
 }
 
 /// Uploads once for `worker`, and returns it for its replacement. The body
@@ -985,7 +1054,14 @@ async fn upload_once(job: UploadJob, worker: usize) -> usize {
         job.payload.clone(),
         sent.clone(),
     )));
-    let result = send_upload(client, deadline, &job.url, body).await;
+    let mut noted = Noted {
+        job: &job,
+        sent: sent.clone(),
+        trace: ConnectionTrace::default(),
+        answer: None,
+    };
+    let result = send_upload(client, deadline, &job.url, body, &noted.trace).await;
+    noted.answer = result.as_ref().ok().map(ConnectionFacts::of);
 
     // A request that was not accepted has still carried data when it had
     // been sending for a while, however it ended: at the timeout or on a
@@ -1093,7 +1169,14 @@ const UPLOAD_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// runs against the listed URL as it did before. That POST shows only that
 /// the place answers. Whether it reads the payload is not known, just as it is
 /// not known for the listed URL.
-async fn upload_target(out: Output, client: &HttpClient, listed: &Url) -> anyhow::Result<Url> {
+///
+/// It sets `version` to the HTTP version of the last answer, if it gets any.
+async fn upload_target(
+    out: Output,
+    client: &HttpClient,
+    listed: &Url,
+    version: &mut &'static str,
+) -> anyhow::Result<Url> {
     let lookup = async {
         let mut target = listed.clone();
         let mut redirects = 0;
@@ -1101,7 +1184,7 @@ async fn upload_target(out: Output, client: &HttpClient, listed: &Url) -> anyhow
             let deadline = stream_deadline(client);
             let resp = match within(
                 deadline,
-                client.send_streaming_once(Method::POST, &target, RequestBody::Empty),
+                client.send_streaming_once(Method::POST, &target, RequestBody::Empty, None),
             )
             .await
             .unwrap_or_else(|| Err(TimedOut(client.timeout()).into()))
@@ -1116,6 +1199,7 @@ async fn upload_target(out: Output, client: &HttpClient, listed: &Url) -> anyhow
                     return Ok(listed.clone());
                 }
             };
+            *version = ConnectionFacts::of(&resp).protocol;
             let status = resp.status();
             let location = resp
                 .headers()
@@ -1265,10 +1349,11 @@ async fn send_upload(
     deadline: Option<tokio::time::Instant>,
     url: &Url,
     body: RequestBody,
+    trace: &ConnectionTrace,
 ) -> anyhow::Result<Response<Body>> {
     within(
         deadline,
-        client.send_streaming_once(Method::POST, url, body),
+        client.send_streaming_once(Method::POST, url, body, Some(trace)),
     )
     .await
     .unwrap_or_else(|| Err(TimedOut(client.timeout()).into()))
@@ -1390,6 +1475,13 @@ mod upload_body {
             state
                 .whole
                 .is_none_or(|whole| whole.duration_since(first) >= SENDING_PROOF)
+        }
+
+        /// When the request sent its first byte, `None` if nothing it has
+        /// sent is in the phase total.
+        pub(in crate::defs::server) fn counted(&self) -> Option<Instant> {
+            let state = self.state.lock().unwrap();
+            state.first.filter(|_| !state.gone)
         }
 
         /// Takes what the request has sent back out of the phase total, and
@@ -1664,6 +1756,8 @@ mod transfer_tests {
             payload,
             counter: Arc::new(BytesCounter::new()),
             outcome: Arc::new(Outcome::default()),
+            unanswered: Arc::default(),
+            version: Arc::new(Mutex::new("HTTP/1.1")),
             running: std::iter::once(Mutex::new(None)).collect(),
         }
     }
@@ -1702,6 +1796,7 @@ mod transfer_tests {
             no_prealloc: false,
             duration,
             probe_redirected: false,
+            probe_protocol: "HTTP/1.1",
         }
     }
 
@@ -1790,7 +1885,7 @@ mod transfer_tests {
         assert_eq!(closed.load(Ordering::SeqCst), 0, "closed before the end");
 
         // The next server's workers start afresh, and these connections go.
-        client.forget_workers();
+        client.forget_connections();
         let deadline = Instant::now() + Duration::from_secs(5);
         while closed.load(Ordering::SeqCst) < opts.requests && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1906,7 +2001,7 @@ mod transfer_tests {
         // or not at all shows.
         opts.upload_size = 50;
 
-        let (_, counted) = server_at(addr)
+        let (_, counted, _) = server_at(addr)
             .upload(&client(), &TelemetryLog::new(), &opts)
             .await
             .expect("an accepted upload is a measurement");
@@ -2240,7 +2335,7 @@ mod transfer_tests {
         opts.no_prealloc = true;
 
         let client = client_with_timeout(Duration::ZERO);
-        let (_, total) = server_at(addr)
+        let (_, total, _) = server_at(addr)
             .upload(&client, &TelemetryLog::new(), &opts)
             .await
             .unwrap();
@@ -2491,7 +2586,7 @@ mod transfer_tests {
         // far more than the buffers on the way take in a second
         opts.upload_size = 32 * 1024;
 
-        let (_, total) = server_at(addr)
+        let (_, total, _) = server_at(addr)
             .upload(&client(), &TelemetryLog::new(), &opts)
             .await
             .expect("a request still sending when the window closed is a measurement");
@@ -2514,7 +2609,7 @@ mod transfer_tests {
         opts.requests = 1;
         opts.no_prealloc = true;
 
-        let (_, total) = server_at(addr)
+        let (_, total, _) = server_at(addr)
             .upload(&client(), &TelemetryLog::new(), &opts)
             .await
             .expect("a stream the server cut is a measurement");
@@ -2671,6 +2766,7 @@ mod upload_target_tests {
             no_prealloc: false,
             duration: Duration::from_millis(500),
             probe_redirected,
+            probe_protocol: "HTTP/1.1",
         }
     }
 
@@ -2712,7 +2808,7 @@ mod upload_target_tests {
                 up.up() && up.redirected,
                 "{status}: the probe was redirected"
             );
-            let (_, total) = server
+            let (_, total, _) = server
                 .upload(&client(), &TelemetryLog::new(), &opts(up.redirected))
                 .await
                 .unwrap_or_else(|e| panic!("{status}: {e:#}"));
@@ -2862,7 +2958,7 @@ mod upload_target_tests {
             })
             .await;
 
-            let (_, total) = server_at(addr)
+            let (_, total, _) = server_at(addr)
                 .upload(&client(), &TelemetryLog::new(), &opts(true))
                 .await
                 .unwrap_or_else(|e| panic!("answer {i}: {e:#}"));

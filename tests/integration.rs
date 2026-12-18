@@ -1182,13 +1182,17 @@ fn help_carries_the_go_clients_option_texts() {
     // --http-version took its place.
     assert!(!flat.contains("--http2"), "{flat}");
 
-    // Go's text for --http-version promises HTTP/3 and proxies, so this one
-    // says what the build can do instead.
-    #[cfg(feature = "http2")]
-    let http_version = "HTTP VERSION for test servers: 1.1, 2, or auto to use HTTP/2 where TLS negotiates it. HTTP/3 is not supported yet";
+    // Go's text for --http-version names HTTP/3 and proxies, so this one says
+    // what the build can do instead, and leaves the proxy out.
+    #[cfg(feature = "http3")]
+    let http_version = "HTTP VERSION for test servers: 1.1, 2, 3, or auto to switch to HTTP/3 when advertised and fall back if it fails. HTTP/3 needs https (see --secure)";
+    #[cfg(all(feature = "http2", not(feature = "http3")))]
+    let http_version = "HTTP VERSION for test servers: 1.1, 2, or auto to use HTTP/2 where TLS negotiates it. This build has no HTTP/3";
     #[cfg(not(feature = "http2"))]
-    let http_version = "HTTP VERSION for test servers: 1.1, or auto, which stays on HTTP/1.1 because this build has no HTTP/2. HTTP/3 is not supported yet";
+    let http_version = "HTTP VERSION for test servers: 1.1, or auto, which stays on HTTP/1.1 because this build has no HTTP/2 or HTTP/3";
     assert!(flat.contains(http_version), "{flat}");
+    assert!(!flat.contains("PROXY"), "{flat}");
+    #[cfg(not(feature = "http3"))]
     assert!(!flat.contains("when advertised"), "{flat}");
 }
 
@@ -1221,6 +1225,7 @@ fn http_version_2_is_refused_where_http2_is_not_built_in() {
     );
 }
 
+#[cfg(not(feature = "http3"))]
 #[test]
 fn http_version_3_is_refused_without_http3_support() {
     let stderr = http_version_error("3");

@@ -221,6 +221,36 @@ async fn connect_one(addr: SocketAddr, opts: &BindOptions) -> io::Result<TcpStre
     socket.connect(addr).await
 }
 
+/// Opens the UDP socket of a QUIC connection to `addr`, bound by the same
+/// options as a TCP connection to it, as the Go client binds it. The caller
+/// has checked that a source address is of `addr`'s family.
+#[cfg(feature = "http3")]
+pub(crate) fn udp_socket(addr: &SocketAddr, opts: &BindOptions) -> io::Result<std::net::UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    let domain = if addr.is_ipv4() {
+        Domain::IPV4
+    } else {
+        Domain::IPV6
+    };
+    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    let sock = SockRef::from(&socket);
+    if let Some(iface) = &opts.interface {
+        bind_to_interface(&sock, iface, addr)?;
+    }
+    if opts.fwmark > 0 {
+        set_fwmark(&sock, opts.fwmark)?;
+    }
+    let local = match opts.source {
+        Some(src) => SocketAddr::new(src, 0),
+        None if addr.is_ipv4() => SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), 0),
+        None => SocketAddr::new(std::net::Ipv6Addr::UNSPECIFIED.into(), 0),
+    };
+    socket.bind(&local.into())?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
+}
+
 fn timed_out() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "connection timed out")
 }

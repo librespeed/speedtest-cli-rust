@@ -21,6 +21,12 @@
 //! with rustls, its plaintext and outgoing-record buffers, 64 KiB each by
 //! default. Capping hyper's own buffers never reached those, so this is no
 //! looser there than what it replaces.
+//!
+//! Over HTTP/3 the meter counts the UDP datagrams a connection sends, so
+//! nothing quinn still holds is counted. QUIC's headers, the encryption and
+//! whatever is sent again are. On a clean link that puts the ceiling a little
+//! above the body bytes. On a slow link it is well above what arrives,
+//! because quinn sends more there than the link carries.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -44,7 +50,7 @@ impl WriteMeter {
         Self::default()
     }
 
-    fn add(&self, n: usize) {
+    pub(crate) fn add(&self, n: usize) {
         *self.written.lock().unwrap() += n as u64;
     }
 

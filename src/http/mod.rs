@@ -3,19 +3,23 @@
 
 pub mod body;
 pub mod connector;
+#[cfg(feature = "http3")]
+pub(crate) mod h3;
 pub mod meter;
 pub mod tls;
 
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, Context as _};
 use bytes::{Bytes, BytesMut};
 use http::header::{HeaderName, HeaderValue, ACCEPT_ENCODING, CONTENT_TYPE, LOCATION, USER_AGENT};
-use http::{Method, Request, Response, StatusCode, Uri};
+use http::uri::Scheme;
+use http::{Extensions, Method, Request, Response, StatusCode, Uri};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Empty, Full};
+use hyper_util::client::legacy::connect::{capture_connection, CaptureConnection};
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use url::Url;
@@ -28,10 +32,12 @@ pub use tls::{Config as TlsConfig, TlsFacts, TlsSettings};
 /// The HTTP version the test servers are reached over (`--http-version`).
 ///
 /// The server list and telemetry are not test servers. They always go over
-/// `Auto`, as the Go client sends them over its default transport.
+/// `Auto` on TCP, as the Go client sends them over its default transport.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HttpVersion {
-    /// HTTP/2 where TLS negotiates it, HTTP/1.1 otherwise.
+    /// HTTP/2 where TLS negotiates it, HTTP/1.1 otherwise. A client of the
+    /// test servers moves a server to HTTP/3 where it advertises it, see
+    /// `HttpClient::for_test_servers`.
     Auto,
     /// HTTP/1.1 only.
     Http1,
@@ -39,6 +45,9 @@ pub enum HttpVersion {
     /// only protocol offered over TLS, and spoken without asking over plain
     /// HTTP. A TLS server that agrees on no protocol gets HTTP/1.1, as in Go.
     Http2,
+    /// HTTP/3 only, which needs https and never falls back to TCP.
+    #[cfg(feature = "http3")]
+    Http3,
 }
 
 impl HttpVersion {
@@ -50,6 +59,9 @@ impl HttpVersion {
             "1" | "1.1" => Ok(Self::Http1),
             "2" if cfg!(feature = "http2") => Ok(Self::Http2),
             "2" => bail!("this build has no HTTP/2 support, so --http-version 2 cannot be used"),
+            #[cfg(feature = "http3")]
+            "3" => Ok(Self::Http3),
+            #[cfg(not(feature = "http3"))]
             "3" => bail!("this build has no HTTP/3 support, so --http-version 3 cannot be used"),
             _ => bail!(
                 "unsupported HTTP version {}, use one of auto, 1.1, 2, 3",
@@ -62,7 +74,13 @@ impl HttpVersion {
     /// HTTP/2 to offer, and `Auto` falls back to HTTP/1.1 there.
     #[cfg(feature = "http2")]
     fn has_h2(self) -> bool {
-        matches!(self, Self::Auto | Self::Http2)
+        match self {
+            Self::Auto | Self::Http2 => true,
+            Self::Http1 => false,
+            // Its TCP connections are those of auto, see `TlsConfig::connector`.
+            #[cfg(feature = "http3")]
+            Self::Http3 => true,
+        }
     }
 }
 
@@ -99,33 +117,108 @@ fn proto_name(version: http::Version) -> &'static str {
 /// hyper copies a connection's extras onto every response served over it, so
 /// these describe the connection the request actually used -- not a throwaway
 /// one opened afterwards to ask, which can differ in address and cipher both.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConnectionFacts {
     /// The address the request reached.
     pub peer: Option<std::net::SocketAddr>,
     /// The HTTP version of the answer, named as Go names it.
     pub protocol: &'static str,
+    /// Whether the connection was encrypted.
+    pub encrypted: bool,
     /// What the TLS handshake settled on, absent over plain HTTP and on a
     /// TLS backend that does not report it.
     pub tls: Option<TlsFacts>,
     /// Whether the request was redirected before this answer.
     pub redirected: bool,
+    /// Whether the request gave up on HTTP/3, before this answer or in the
+    /// middle of it.
+    pub fell_back: bool,
 }
 
 impl ConnectionFacts {
-    fn of<B>(resp: &Response<B>) -> Self {
+    pub fn of<B>(resp: &Response<B>) -> Self {
+        Self::from_extras(resp.extensions(), proto_name(resp.version()))
+    }
+
+    fn from_extras(extras: &Extensions, protocol: &'static str) -> Self {
         Self {
-            peer: resp.extensions().get::<connector::PeerAddr>().map(|p| p.0),
-            protocol: proto_name(resp.version()),
-            tls: resp.extensions().get::<TlsFacts>().cloned(),
-            redirected: resp.extensions().get::<Redirected>().is_some(),
+            peer: extras.get::<connector::PeerAddr>().map(|p| p.0),
+            protocol,
+            encrypted: extras.get::<Encrypted>().is_some(),
+            tls: extras.get::<TlsFacts>().cloned(),
+            redirected: extras.get::<Redirected>().is_some(),
+            fell_back: extras.get::<FellBack>().is_some(),
         }
     }
 }
 
+/// Marks a response that came over TLS. The scheme tells, because not every
+/// TLS backend reports `TlsFacts`.
+#[derive(Clone, Copy, Debug)]
+struct Encrypted;
+
 /// Marks a response that answered a redirected request.
 #[derive(Clone, Copy, Debug)]
 struct Redirected;
+
+/// Marks a response to a request that gave up on HTTP/3 before it.
+#[derive(Clone, Copy, Debug)]
+struct FellBack;
+
+/// Learns what a request runs over without its answer, which an upload that is
+/// cut off never gets.
+#[derive(Clone, Debug, Default)]
+pub struct ConnectionTrace(Arc<Mutex<Traced>>);
+
+#[derive(Debug, Default)]
+enum Traced {
+    /// The request has not been sent yet.
+    #[default]
+    Nothing,
+    /// Sent over TCP, on the connection hyper picked for it.
+    Tcp {
+        connection: CaptureConnection,
+        encrypted: bool,
+    },
+    #[cfg(feature = "http3")]
+    Http3,
+}
+
+impl ConnectionTrace {
+    fn set(&self, traced: Traced) {
+        *self.0.lock().unwrap() = traced;
+    }
+
+    /// What the answer would say of the connection, `None` before there is
+    /// one. It cannot tell HTTP/1.0 from HTTP/1.1, which only the answer
+    /// does, and has no peer over HTTP/3.
+    pub fn facts(&self) -> Option<ConnectionFacts> {
+        let (extras, protocol) = match &*self.0.lock().unwrap() {
+            Traced::Nothing => return None,
+            Traced::Tcp {
+                connection,
+                encrypted,
+            } => {
+                let connected = connection.connection_metadata();
+                let connected = connected.as_ref()?;
+                let mut extras = Extensions::new();
+                connected.get_extras(&mut extras);
+                if *encrypted {
+                    extras.insert(Encrypted);
+                }
+                let h2 = connected.is_negotiated_h2();
+                (extras, if h2 { "HTTP/2.0" } else { "HTTP/1.1" })
+            }
+            #[cfg(feature = "http3")]
+            Traced::Http3 => {
+                let mut extras = Extensions::new();
+                extras.insert(Encrypted);
+                (extras, "HTTP/3.0")
+            }
+        };
+        Some(ConnectionFacts::from_extras(&extras, protocol))
+    }
+}
 
 /// The redirect that is an error instead of being followed, as in Go's
 /// `http.Client`: the tenth, so at most ten requests go out.
@@ -180,6 +273,47 @@ fn origin_of(url: &Url) -> String {
         Some(port) => format!("{}://{host}:{port}", url.scheme()),
         None => format!("{}://{host}", url.scheme()),
     }
+}
+
+/// A server as the Go client names it: the URL's host, with the port where the
+/// URL gives one other than its scheme's.
+#[cfg(feature = "http3")]
+fn host_key(url: &Url) -> String {
+    let host = url.host_str().unwrap_or_default();
+    match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    }
+}
+
+/// A failed HTTP/3 request, as the Go client words it. The error can carry
+/// text from the server, such as a certificate name or a close reason, so it
+/// is sanitized like the host.
+#[cfg(feature = "http3")]
+fn h3_failure(host: &str, e: &anyhow::Error) -> String {
+    format!(
+        "HTTP/3 to {} failed: {}",
+        crate::output::sanitize(host),
+        crate::output::error_text(e)
+    )
+}
+
+/// Marks the answer to a request that went over TCP after all.
+#[cfg(feature = "http3")]
+fn fell_back(mut resp: Response<Body>) -> Response<Body> {
+    resp.extensions_mut().insert(FellBack);
+    resp
+}
+
+/// A GET without a body, made again to go over the other protocol.
+#[cfg(feature = "http3")]
+fn bodiless_copy(req: &Request<ReqBody>) -> Request<ReqBody> {
+    let mut copy = Request::new(empty_body());
+    *copy.method_mut() = req.method().clone();
+    *copy.uri_mut() = req.uri().clone();
+    *copy.version_mut() = req.version();
+    *copy.headers_mut() = req.headers().clone();
+    copy
 }
 
 /// An empty request body.
@@ -321,13 +455,17 @@ pub struct HttpClient {
     builder: hyper_util::client::legacy::Builder,
     connector: MeteredConnector<tls::Connector>,
     /// The clients of the transfer workers, by worker, made on first use and
-    /// kept until `forget_workers`. See `worker`.
+    /// kept until `forget_connections`. See `worker`.
     workers: Arc<std::sync::Mutex<Vec<HttpClient>>>,
     /// What this client's connections have written, which the upload total is
     /// not allowed past; see `meter`.
     wire: Arc<WriteMeter>,
     timeout: Duration,
     user_agent: HeaderValue,
+    version: HttpVersion,
+    /// HTTP/3, for a client of the test servers. See `for_test_servers`.
+    #[cfg(feature = "http3")]
+    h3: Option<h3::H3>,
 }
 
 impl HttpClient {
@@ -351,17 +489,55 @@ impl HttpClient {
             wire,
             timeout,
             user_agent: HeaderValue::from_str(user_agent)?,
+            version,
+            #[cfg(feature = "http3")]
+            h3: None,
         })
     }
 
+    /// Makes this the client of the test servers, which is the only one that
+    /// speaks HTTP/3: under `--http-version 3`, and under auto where a server
+    /// advertises it. The server list and telemetry go over a client without
+    /// it, as the Go client sends them over TCP. `out` is where a switch is
+    /// told. A build without HTTP/3 has nothing to set up.
+    pub fn for_test_servers(
+        self,
+        bind: BindOptions,
+        tls: &tls::Config,
+        out: crate::output::Output,
+    ) -> anyhow::Result<Self> {
+        #[cfg(feature = "http3")]
+        {
+            let mut client = self;
+            if matches!(client.version, HttpVersion::Auto | HttpVersion::Http3) {
+                client.h3 = Some(h3::H3::new(
+                    tls,
+                    bind,
+                    client.wire.clone(),
+                    client.version == HttpVersion::Auto,
+                    client.timeout,
+                    out,
+                )?);
+            }
+            Ok(client)
+        }
+        #[cfg(not(feature = "http3"))]
+        {
+            let _ = (bind, tls, out);
+            Ok(self)
+        }
+    }
+
     /// The client of transfer worker `worker`, which opens connections of its
-    /// own. HTTP/2 would otherwise carry the streams of every worker over one
-    /// TCP connection with one congestion window, where HTTP/1.1 opens one
-    /// per stream. It is kept until `forget_workers`, so under HTTP/2 the
-    /// upload goes on over the connections the download opened. HTTP/1.1
-    /// closes a connection whose transfer was cut off, so there the upload
-    /// opens new ones. The Go client keeps a transport per worker for both
-    /// reasons. What the connections write still goes to the same meter.
+    /// own. HTTP/2 and HTTP/3 would otherwise carry the streams of every
+    /// worker over one connection with one congestion window, where HTTP/1.1
+    /// opens one per stream. The client is kept until `forget_connections`, so
+    /// under HTTP/2 the upload goes on over the connections the download
+    /// opened. HTTP/1.1 closes a connection whose transfer was cut off, so
+    /// there the upload opens new ones. The Go client keeps a transport per
+    /// worker for both reasons. What the connections write still goes to the
+    /// same meter. Which servers auto mode reaches over HTTP/3 is shared too,
+    /// and outlives the workers.
     pub fn worker(&self, worker: usize) -> Self {
         let mut workers = self.workers.lock().unwrap();
         while workers.len() <= worker {
@@ -373,17 +549,25 @@ impl HttpClient {
                 wire: self.wire.clone(),
                 timeout: self.timeout,
                 user_agent: self.user_agent.clone(),
+                version: self.version,
+                #[cfg(feature = "http3")]
+                h3: self.h3.as_ref().map(h3::H3::for_worker),
             });
         }
         workers[worker].clone()
     }
 
     /// Drops the clients of the workers, and their connections with them once
-    /// no transfer holds one. HTTP/2 keeps a connection open after a phase
-    /// ends, and the pools have no idle timeout, so each worker would
-    /// otherwise keep one to every server of the run.
-    pub fn forget_workers(&self) {
+    /// no transfer holds one, and this client's QUIC connections. HTTP/2 and
+    /// HTTP/3 keep a connection open after a phase ends, and the workers'
+    /// pools have no idle timeout, so each worker would otherwise keep one to
+    /// every server of the run.
+    pub fn forget_connections(&self) {
         self.workers.lock().unwrap().clear();
+        #[cfg(feature = "http3")]
+        if let Some(h3) = &self.h3 {
+            h3.forget_connections();
+        }
     }
 
     /// What this client's connections have written so far.
@@ -462,11 +646,11 @@ impl HttpClient {
         headers: &[(HeaderName, HeaderValue)],
         body: RequestBody,
     ) -> anyhow::Result<Response<Body>> {
-        self.send(method, url, headers, body, true).await
+        self.send(method, url, headers, body, true, None).await
     }
 
     /// `request`, or with `follow` false a single request whose redirect is
-    /// returned as its answer.
+    /// returned as its answer. `trace` learns what the request runs over.
     async fn send(
         &self,
         method: Method,
@@ -474,6 +658,7 @@ impl HttpClient {
         headers: &[(HeaderName, HeaderValue)],
         body: RequestBody,
         follow: bool,
+        trace: Option<&ConnectionTrace>,
     ) -> anyhow::Result<Response<Body>> {
         // Go decides this on the original request, not on each hop.
         let replayable = !matches!(body, RequestBody::Stream(_));
@@ -482,6 +667,7 @@ impl HttpClient {
         let mut url = url.clone();
         let mut method = method;
         let mut sent = 0;
+        let mut fell_back = false;
 
         loop {
             // Go's error. The connectors cannot be left to it: hyper-tls
@@ -502,7 +688,14 @@ impl HttpClient {
                 }
                 builder = builder.header(name.clone(), value.clone());
             }
+            if let Some(trace) = trace {
+                builder = builder.extension(trace.clone());
+            }
 
+            // What Go asks again over the other protocol when auto mode moves
+            // a server between TCP and HTTP/3.
+            let bodiless_get =
+                method == Method::GET && matches!(body, Some(RequestBody::Empty) | None);
             let outgoing = match &mut body {
                 Some(RequestBody::Bytes(bytes)) => full_body(bytes.clone()),
                 // What stays behind is never sent: a 307 or 308 answering a
@@ -510,10 +703,20 @@ impl HttpClient {
                 Some(RequestBody::Stream(stream)) => std::mem::replace(stream, empty_body()),
                 Some(RequestBody::Empty) | None => empty_body(),
             };
-            let mut resp = self.tcp(builder.body(outgoing)?).await?;
+            let mut resp = self
+                .round_trip(&url, builder.body(outgoing)?, bodiless_get)
+                .await?;
             sent += 1;
+            fell_back |= resp.extensions().get::<FellBack>().is_some();
+            let extensions = resp.extensions_mut();
+            if url.scheme() == "https" {
+                extensions.insert(Encrypted);
+            }
             if sent > 1 {
-                resp.extensions_mut().insert(Redirected);
+                extensions.insert(Redirected);
+            }
+            if fell_back {
+                extensions.insert(FellBack);
             }
             if !follow {
                 return Ok(resp);
@@ -565,8 +768,119 @@ impl HttpClient {
         }
     }
 
-    async fn tcp(&self, req: Request<ReqBody>) -> anyhow::Result<Response<Body>> {
+    /// Sends one request, over what reaches its server.
+    async fn round_trip(
+        &self,
+        url: &Url,
+        req: Request<ReqBody>,
+        bodiless_get: bool,
+    ) -> anyhow::Result<Response<Body>> {
+        #[cfg(feature = "http3")]
+        {
+            if let Some(h3) = &self.h3 {
+                // Boxed, as the HTTP/3 future takes several KB that every
+                // request would carry otherwise, over TCP too. A debug build
+                // then overflows the 1 MiB main thread stack on Windows.
+                return Box::pin(self.round_trip_h3(h3, url, req, bodiless_get)).await;
+            }
+            if self.version == HttpVersion::Http3 {
+                bail!("HTTP/3 is set up only for the test servers");
+            }
+        }
+        let _ = (url, bodiless_get);
+        self.tcp(req).await
+    }
+
+    async fn tcp(&self, mut req: Request<ReqBody>) -> anyhow::Result<Response<Body>> {
+        if let Some(trace) = req.extensions().get::<ConnectionTrace>().cloned() {
+            trace.set(Traced::Tcp {
+                encrypted: req.uri().scheme() == Some(&Scheme::HTTPS),
+                connection: capture_connection(&mut req),
+            });
+        }
         Ok(self.inner.request(req).await?.map(Body::hyper))
+    }
+
+    #[cfg(feature = "http3")]
+    async fn quic(
+        &self,
+        h3: &h3::H3,
+        url: &Url,
+        req: Request<ReqBody>,
+    ) -> anyhow::Result<Response<Body>> {
+        if let Some(trace) = req.extensions().get::<ConnectionTrace>() {
+            trace.set(Traced::Http3);
+        }
+        h3.request(url, req).await
+    }
+
+    /// The Go client's `protoTransport.roundTrip`. Under `--http-version 3`
+    /// every request goes over HTTP/3, a failure is printed, and nothing falls
+    /// back. Under auto a server stays on TCP until an answer advertises
+    /// HTTP/3, and goes back to TCP for good when a request over it fails. A
+    /// GET without a body is then asked again over the other protocol, so the
+    /// probe reports what the test runs over and a failure costs no request.
+    #[cfg(feature = "http3")]
+    async fn round_trip_h3(
+        &self,
+        h3: &h3::H3,
+        url: &Url,
+        req: Request<ReqBody>,
+        bodiless_get: bool,
+    ) -> anyhow::Result<Response<Body>> {
+        let host = host_key(url);
+        if self.version == HttpVersion::Http3 {
+            if url.scheme() != "https" {
+                let e = anyhow::anyhow!("HTTP/3 requires https, try --secure");
+                crate::write_error!("{}\n", h3_failure(&host, &e));
+                return Err(e);
+            }
+            return self
+                .quic(h3, url, req)
+                .await
+                .inspect_err(|e| crate::write_error!("{}\n", h3_failure(&host, e)));
+        }
+        if self.version != HttpVersion::Auto || url.scheme() != "https" {
+            return self.tcp(req).await;
+        }
+
+        let mut req = req;
+        let mut route = h3.route(&host);
+        loop {
+            if route == h3::Route::H3 {
+                if h3.went_silent(url).await {
+                    h3.fall_back(&host, &h3::Silence.into());
+                    return self.tcp(req).await.map(fell_back);
+                }
+                let copy = bodiless_get.then(|| bodiless_copy(&req));
+                return match self.quic(h3, url, req).await {
+                    Ok(resp) => Ok(resp),
+                    Err(e) => {
+                        h3.fall_back(&host, &e);
+                        match copy {
+                            Some(copy) => self.tcp(copy).await.map(fell_back),
+                            None => Err(e),
+                        }
+                    }
+                };
+            }
+
+            let copy = (route == h3::Route::Unknown && bodiless_get).then(|| bodiless_copy(&req));
+            let resp = self.tcp(req).await?;
+            if route != h3::Route::Unknown || !h3::advertises_h3(resp.headers(), url) {
+                return Ok(resp);
+            }
+            // Another request may have fallen back meanwhile, for good.
+            if h3.advertised(&host) != h3::Route::H3 {
+                return Ok(resp);
+            }
+            let Some(copy) = copy else {
+                return Ok(resp);
+            };
+            drop(resp);
+            req = copy;
+            route = h3::Route::H3;
+        }
     }
 
     /// Performs a GET request and reads the whole response body.
@@ -594,8 +908,14 @@ impl HttpClient {
                 .request(Method::GET, url, &[], RequestBody::Empty)
                 .await?;
             let status = resp.status();
-            let facts = ConnectionFacts::of(&resp);
-            drain_body(resp.into_body()).await?;
+            let mut facts = ConnectionFacts::of(&resp);
+            if let Err(e) = drain_body(resp.into_body()).await {
+                // The next request goes over TCP, so this is not the end.
+                if !e.downcast_ref().is_some_and(BodyError::is_silence) {
+                    return Err(e);
+                }
+                facts.fell_back = true;
+            }
             Ok::<_, anyhow::Error>((status, facts))
         };
 
@@ -674,15 +994,17 @@ impl HttpClient {
 
     /// `send_streaming` without following a redirect: the redirect is the
     /// answer. For the upload, whose body a 301, 302 or 303 would drop and a
-    /// 307 or 308 cannot have sent again.
+    /// 307 or 308 cannot have sent again. `trace` learns what the request
+    /// runs over.
     pub async fn send_streaming_once(
         &self,
         method: Method,
         url: &Url,
         body: RequestBody,
+        trace: Option<&ConnectionTrace>,
     ) -> anyhow::Result<Response<Body>> {
         let headers = vec![(ACCEPT_ENCODING, HeaderValue::from_static("identity"))];
-        self.send(method, url, &headers, body, false).await
+        self.send(method, url, &headers, body, false, trace).await
     }
 }
 
@@ -1232,7 +1554,11 @@ mod request_tests {
         assert_eq!(HttpVersion::parse("1").unwrap(), HttpVersion::Http1);
         #[cfg(feature = "http2")]
         assert_eq!(HttpVersion::parse("2").unwrap(), HttpVersion::Http2);
-        for refused in ["3", "1.0", "2.0", "AUTO", "", " 1.1"] {
+        #[cfg(feature = "http3")]
+        assert_eq!(HttpVersion::parse("3").unwrap(), HttpVersion::Http3);
+        #[cfg(not(feature = "http3"))]
+        assert!(HttpVersion::parse("3").is_err());
+        for refused in ["4", "3.0", "1.0", "2.0", "AUTO", "", " 1.1"] {
             assert!(HttpVersion::parse(refused).is_err(), "{refused:?}");
         }
     }
