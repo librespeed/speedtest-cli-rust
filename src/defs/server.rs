@@ -8,7 +8,6 @@ use anyhow::Context as _;
 use bytes::Bytes;
 use http::{Method, Response, StatusCode};
 use http_body_util::BodyExt;
-use hyper::body::Incoming;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 use url::Url;
@@ -17,7 +16,7 @@ use crate::defs::bytes_counter::{random_data, BytesCounter};
 use crate::defs::telemetry::TelemetryLog;
 use crate::defs::{leading_address, GetIPResult};
 use crate::http::tls::OPENSSL;
-use crate::http::{HttpClient, IpFamily, RequestBody};
+use crate::http::{Body, HttpClient, IpFamily, RequestBody};
 use crate::output::Output;
 use crate::ping::{compute_jitter, icmp_rtts, resolve_host};
 use crate::quote::GoQuote;
@@ -1345,7 +1344,7 @@ async fn send_request(
     method: Method,
     url: &Url,
     body: RequestBody,
-) -> anyhow::Result<Response<Incoming>> {
+) -> anyhow::Result<Response<Body>> {
     within(deadline, client.send_streaming(method, url, body))
         .await
         .unwrap_or_else(|| Err(TimedOut(client.timeout()).into()))
@@ -1360,7 +1359,7 @@ async fn send_upload(
     deadline: Option<tokio::time::Instant>,
     url: &Url,
     body: RequestBody,
-) -> anyhow::Result<Response<Incoming>> {
+) -> anyhow::Result<Response<Body>> {
     within(
         deadline,
         client.send_streaming_once(Method::POST, url, body),
@@ -1379,9 +1378,9 @@ async fn send_upload(
 /// that never ends it.
 async fn refusal(
     phase: &str,
-    resp: Response<Incoming>,
+    resp: Response<Body>,
     deadline: Option<tokio::time::Instant>,
-) -> anyhow::Result<Response<Incoming>> {
+) -> anyhow::Result<Response<Body>> {
     let status = resp.status();
     if status.is_success() {
         return Ok(resp);

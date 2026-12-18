@@ -1,6 +1,7 @@
 //! HTTP client built directly on hyper so that socket binding options
 //! (`--source`, `--interface`, `--fwmark`) can be honoured.
 
+pub mod body;
 pub mod connector;
 pub mod meter;
 pub mod tls;
@@ -15,11 +16,11 @@ use http::header::{HeaderName, HeaderValue, ACCEPT_ENCODING, CONTENT_TYPE, LOCAT
 use http::{Method, Request, Response, StatusCode, Uri};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Empty, Full};
-use hyper::body::Incoming;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use url::Url;
 
+pub use body::{Body, BodyError};
 pub use connector::{BindOptions, IpFamily};
 pub use meter::{MeteredConnector, WriteMeter};
 pub use tls::{Config as TlsConfig, TlsFacts, TlsSettings};
@@ -196,7 +197,7 @@ pub fn full_body(b: Bytes) -> ReqBody {
 /// The cap bounds memory, not time: a peer that stays under it by sending
 /// slowly is stopped by the request timeout alone, and `--timeout 0` leaves
 /// no time bound at all.
-async fn collect_limited(body: Incoming, limit: usize) -> anyhow::Result<Bytes> {
+async fn collect_limited(body: Body, limit: usize) -> anyhow::Result<Bytes> {
     let mut body = body;
     let mut out = BytesMut::new();
 
@@ -216,10 +217,7 @@ async fn collect_limited(body: Incoming, limit: usize) -> anyhow::Result<Bytes> 
 /// Reads the whole body of a success, up to `limit` bytes. Another status comes
 /// with an error page, which is left unread, so one that breaks off does not
 /// take the status with it.
-async fn success_body(
-    resp: Response<Incoming>,
-    limit: usize,
-) -> anyhow::Result<(StatusCode, Bytes)> {
+async fn success_body(resp: Response<Body>, limit: usize) -> anyhow::Result<(StatusCode, Bytes)> {
     let status = resp.status();
     let body = if status.is_success() {
         collect_limited(resp.into_body(), limit).await?
@@ -234,7 +232,7 @@ async fn success_body(
 /// Bodies the program does not read still have to be consumed for the
 /// connection to be reusable, and buffering them hands a server control of
 /// this process's memory.
-async fn drain_body(body: Incoming) -> anyhow::Result<u64> {
+async fn drain_body(body: Body) -> anyhow::Result<u64> {
     let mut body = body;
     let mut n = 0u64;
 
@@ -482,7 +480,7 @@ impl HttpClient {
         url: &Url,
         headers: &[(HeaderName, HeaderValue)],
         body: RequestBody,
-    ) -> anyhow::Result<Response<Incoming>> {
+    ) -> anyhow::Result<Response<Body>> {
         self.send(method, url, headers, body, true).await
     }
 
@@ -495,7 +493,7 @@ impl HttpClient {
         headers: &[(HeaderName, HeaderValue)],
         body: RequestBody,
         follow: bool,
-    ) -> anyhow::Result<Response<Incoming>> {
+    ) -> anyhow::Result<Response<Body>> {
         // Go decides this on the original request, not on each hop.
         let replayable = !matches!(body, RequestBody::Stream(_));
         // None once a 301, 302 or 303 has dropped the body.
@@ -531,7 +529,7 @@ impl HttpClient {
                 Some(RequestBody::Stream(stream)) => std::mem::replace(stream, empty_body()),
                 Some(RequestBody::Empty) | None => empty_body(),
             };
-            let mut resp = self.inner.request(builder.body(outgoing)?).await?;
+            let mut resp = self.tcp(builder.body(outgoing)?).await?;
             sent += 1;
             if sent > 1 {
                 resp.extensions_mut().insert(Redirected);
@@ -584,6 +582,10 @@ impl HttpClient {
             }
             url = next;
         }
+    }
+
+    async fn tcp(&self, req: Request<ReqBody>) -> anyhow::Result<Response<Body>> {
+        Ok(self.inner.request(req).await?.map(Body::hyper))
     }
 
     /// Performs a GET request and reads the whole body of a success.
@@ -679,7 +681,7 @@ impl HttpClient {
         method: Method,
         url: &Url,
         body: RequestBody,
-    ) -> anyhow::Result<Response<Incoming>> {
+    ) -> anyhow::Result<Response<Body>> {
         // Speed tests must measure the wire, not a decompressed stream.
         let headers = vec![(ACCEPT_ENCODING, HeaderValue::from_static("identity"))];
         self.request(method, url, &headers, body).await
@@ -693,7 +695,7 @@ impl HttpClient {
         method: Method,
         url: &Url,
         body: RequestBody,
-    ) -> anyhow::Result<Response<Incoming>> {
+    ) -> anyhow::Result<Response<Body>> {
         let headers = vec![(ACCEPT_ENCODING, HeaderValue::from_static("identity"))];
         self.send(method, url, &headers, body, false).await
     }
