@@ -275,6 +275,17 @@ fn version_reports_program_name_and_license() {
 }
 
 #[test]
+fn version_has_short_forms() {
+    let long = run(&["--version"]);
+    for short in ["-v", "-V"] {
+        let out = run(&[short]);
+        assert!(out.status.success(), "{short}");
+        assert_eq!(stdout_of(&out), stdout_of(&long), "{short}");
+        assert!(out.stderr.is_empty(), "{short}");
+    }
+}
+
+#[test]
 fn csv_header_matches_the_go_implementation() {
     let out = run(&["--csv-header"]);
     assert!(out.status.success());
@@ -679,8 +690,8 @@ fn out_of_range_numeric_options_are_rejected() {
             "--{option} {value} was accepted"
         );
         assert_eq!(
-            stdout_of(&out),
-            format!("Incorrect Usage: invalid value \"{value}\" for flag -{option}: value out of range\n\n")
+            String::from_utf8_lossy(&out.stderr),
+            format!("Terminated due to error: invalid value \"{value}\" for flag -{option}: value out of range\n")
         );
     }
 }
@@ -969,8 +980,8 @@ fn hostile_backend_text_is_stripped_from_every_output() {
     assert!(row.ends_with(",203.0.113.9[2J\n"), "{row}");
 }
 
-// A usage error is reported on both streams, the way the Go client's CLI
-// library and its main do between them, and exits 1.
+// A usage error is reported once, on stderr, and exits 1. Nothing goes to
+// stdout, where a script reads the results.
 #[test]
 fn common_usage_errors_are_reported_the_way_the_go_client_reports_them() {
     for (args, message) in [
@@ -987,7 +998,7 @@ fn common_usage_errors_are_reported_the_way_the_go_client_reports_them() {
     ] {
         let out = run(&args);
         assert_eq!(out.status.code(), Some(1), "{args:?}");
-        assert_eq!(stdout_of(&out), format!("Incorrect Usage: {message}\n\n"));
+        assert_eq!(stdout_of(&out), "", "{args:?}");
         assert_eq!(
             String::from_utf8_lossy(&out.stderr),
             format!("Terminated due to error: {message}\n")

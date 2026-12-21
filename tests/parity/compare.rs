@@ -186,14 +186,31 @@ fn help_options(lines: &[String]) -> Vec<String> {
     let mut view = vec![format!("about: {}", about.unwrap_or_default())];
     for option in options {
         let text = option.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let (text, aliases) = split_aliases(&text);
         let (text, default) = split_default(&text);
+        let mut names = option.names;
+        names.extend(aliases);
         let default = match default {
             Some(default) if default != "false" => format!(" (default {default})"),
             _ => String::new(),
         };
-        view.push(format!("{}{default}: {text}", option.names.join(", ")));
+        view.push(format!("{}{default}: {text}", names.join(", ")));
     }
     view
+}
+
+/// Splits a trailing `[alias: -x]` or `[aliases: -x, -y]` off an option's text.
+/// clap names a second short form there, and urfave/cli next to the first one.
+fn split_aliases(text: &str) -> (String, Vec<String>) {
+    for open in ["[alias: ", "[aliases: "] {
+        if let Some(at) = text.rfind(open) {
+            if let Some(names) = text[at + open.len()..].strip_suffix(']') {
+                let names = names.split(", ").map(str::to_string).collect();
+                return (text[..at].trim_end().to_string(), names);
+            }
+        }
+    }
+    (text.to_string(), Vec::new())
 }
 
 /// Splits a trailing `(default: x)` or `[default: x]` off an option's text.
@@ -271,6 +288,7 @@ mod tests {
             "",
             "GLOBAL OPTIONS:",
             "   --help, -h                               show help",
+            "   --version, -v, -V                        Show the version number and exit (default: false)",
             "   --ipv4, -4                               Force IPv4 only (default: false)",
             "   --no-icmp                                Do not use ICMP ping. ICMP doesn't work well under Linux",
             "                                            at this moment, so you might want to disable it (default: false)",
@@ -292,6 +310,8 @@ mod tests {
             "Options:",
             "  -h, --help",
             "          show help",
+            "  -v, --version",
+            "          Show the version number and exit [alias: -V]",
             "  -4, --ipv4",
             "          Force IPv4 only",
             "      --no-icmp",
@@ -316,6 +336,7 @@ mod tests {
             [
                 "about: Test your Internet speed with LibreSpeed",
                 "--help, -h: show help",
+                "--version, -v, -V: Show the version number and exit",
                 "--ipv4, -4: Force IPv4 only",
                 "--no-icmp: Do not use ICMP ping. ICMP doesn't work well under Linux at this moment, so you might want to disable it",
                 "--distance (default km): Change distance unit shown in ISP info",
@@ -330,7 +351,7 @@ mod tests {
 
     #[test]
     fn the_help_view_keeps_a_usage_error_and_folds_the_help() {
-        let usage = lines(&["Incorrect Usage: flag provided but not defined: -x", ""]);
+        let usage = lines(&["Terminated due to error: flag provided but not defined: -x"]);
         assert_eq!(View::Help.apply(usage.clone()), usage);
         let help = lines(&[
             "About",

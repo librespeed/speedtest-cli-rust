@@ -237,7 +237,9 @@ deliberately different.
 
 - **Go's command line quirks are not copied.** The command line is parsed by
   clap, so:
-  - `-json` is not `--json`: long options take two dashes.
+  - `-json` is not `--json`, and `--v` is not `-v`: long options take two
+    dashes and short ones take one.
+  - Short options can be joined, `-4v` for `-4 -v`. Go refuses that.
   - Numbers are decimal. Go reads `010` as 8 and accepts `0x10` and `1_000`.
   - An argument that is not an option is refused. Go ignores it, and every
     option after it.
