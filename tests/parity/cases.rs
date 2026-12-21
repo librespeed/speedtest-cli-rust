@@ -11,7 +11,7 @@ use crate::compare::View;
 
 /// The commit of librespeed/speedtest-cli the expectations were recorded
 /// against. CI builds exactly this one; keep `.github/workflows/ci.yml` in step.
-pub const GO_COMMIT: &str = "8ff85efeb8e290101ac9e6959ad09ba03e15b8fe";
+pub const GO_COMMIT: &str = "e7e019eeba0a1cff2d062f943b77f5b73018594b";
 
 /// Why a difference is there: the words of README.md that explain it, so a
 /// difference nobody documented cannot be declared.
@@ -26,6 +26,7 @@ pub enum Why {
     SchemeCase,
     NumbersRefused,
     SingleDash,
+    JoinedShort,
     DecimalNumbers,
     Positional,
     RepeatedOrSplit,
@@ -53,7 +54,8 @@ impl Why {
             Why::WrongAddress => "**A wrong address in a server list costs only that server.**",
             Why::SchemeCase => "**A server URL's scheme keeps its case.**",
             Why::NumbersRefused => "**Numbers the Go client cannot act on are refused.**",
-            Why::SingleDash => "`-json` is not `--json`: long options take two dashes.",
+            Why::SingleDash => "`-json` is not `--json`, and `--v` is not `-v`:",
+            Why::JoinedShort => "Short options can be joined, `-4v` for `-4 -v`.",
             Why::DecimalNumbers => "Numbers are decimal. Go reads `010` as 8",
             Why::Positional => "An argument that is not an option is refused.",
             Why::RepeatedOrSplit => "`--server 1,2` is not split into two servers",
@@ -405,14 +407,6 @@ fn usage() -> Vec<Case> {
         listed("bad_value", SERVERS, &["--concurrent", "abc", "--list"]),
         listed("missing_value", SERVERS, &["--list", "--duration"]),
         listed("bad_bool", SERVERS, &["--list", "--json=foo"])
-        .stdout(
-            &[Why::BooleanValue],
-            &[
-                "Incorrect Usage: invalid boolean value \"foo\" for -json: parse error",
-                "",
-            ],
-            &[],
-        )
         .stderr(
             &[Why::BooleanValue],
             &[
@@ -427,15 +421,6 @@ fn usage() -> Vec<Case> {
             ],
         ),
         listed("bad_syntax", SERVERS, &["---list"])
-        .stdout(
-            &[Why::RarerUsageErrors],
-            &[
-                "Incorrect Usage: bad flag syntax: ---list",
-            ],
-            &[
-                "Incorrect Usage: flag provided but not defined: -list",
-            ],
-        )
         .stderr(
             &[Why::RarerUsageErrors],
             &[
@@ -446,14 +431,6 @@ fn usage() -> Vec<Case> {
             ],
         ),
         listed("two_forms", SERVERS, &["--ipv4", "-4", "--list"])
-        .stdout(
-            &[Why::RarerUsageErrors],
-            &[
-                "Incorrect Usage: Cannot use two forms of the same flag: 4 ipv4",
-                "",
-            ],
-            &[],
-        )
         .stderr(
             &[Why::RarerUsageErrors],
             &[
@@ -474,10 +451,7 @@ fn usage() -> Vec<Case> {
                 "1: Fixture Live (http://127.0.0.1:<LIVE>/)  [Sponsor: Fixture Sponsor @ https://example.org]",
                 "2: Fixture Dead (http://127.0.0.1:<DEAD>/) ",
             ],
-            &[
-                "Incorrect Usage: flag provided but not defined: -l",
-                "",
-            ],
+            &[],
         )
         .stderr(
             &[Why::SingleDash],
@@ -496,10 +470,7 @@ fn usage() -> Vec<Case> {
                 "1: Fixture Live (http://127.0.0.1:<LIVE>/)  [Sponsor: Fixture Sponsor @ https://example.org]",
                 "2: Fixture Dead (http://127.0.0.1:<DEAD>/) ",
             ],
-            &[
-                "Incorrect Usage: unexpected argument: foo",
-                "",
-            ],
+            &[],
         )
         .stderr(
             &[Why::Positional],
@@ -518,10 +489,7 @@ fn usage() -> Vec<Case> {
                 "1: Fixture Live (http://127.0.0.1:<LIVE>/)  [Sponsor: Fixture Sponsor @ https://example.org]",
                 "2: Fixture Dead (http://127.0.0.1:<DEAD>/) ",
             ],
-            &[
-                "Incorrect Usage: invalid value \"1,2\" for flag -server: parse error",
-                "",
-            ],
+            &[],
         )
         .stderr(
             &[Why::RepeatedOrSplit],
@@ -534,15 +502,6 @@ fn usage() -> Vec<Case> {
         )
         .exit(&[Why::RepeatedOrSplit], 0, 1),
         listed("bad_list_value", SERVERS, &["--server", "1,x", "--list"])
-        .stdout(
-            &[Why::ListValueCause],
-            &[
-                "Incorrect Usage: invalid value \"1,x\" for flag -server: strconv.ParseInt: parsing \"x\": invalid syntax",
-            ],
-            &[
-                "Incorrect Usage: invalid value \"1,x\" for flag -server: parse error",
-            ],
-        )
         .stderr(
             &[Why::ListValueCause],
             &[
@@ -613,10 +572,7 @@ fn usage() -> Vec<Case> {
         case("help_and_bogus", &["--help", "--bogus-flag"]).view(View::Help)
         .stdout(
             &[Why::HelpFirst],
-            &[
-                "Incorrect Usage: flag provided but not defined: -bogus-flag",
-                "",
-            ],
+            &[],
             &[
                 "<HELP>",
             ],
@@ -629,6 +585,38 @@ fn usage() -> Vec<Case> {
             &[],
         )
         .exit(&[Why::HelpFirst], 1, 0),
+        case("short_with_two_dashes", &["--h"]).view(View::Help)
+        .stdout(
+            &[Why::SingleDash],
+            &[
+                "<HELP>",
+            ],
+            &[],
+        )
+        .stderr(
+            &[Why::SingleDash],
+            &[],
+            &[
+                "Terminated due to error: flag provided but not defined: -h",
+            ],
+        )
+        .exit(&[Why::SingleDash], 0, 1),
+        case("joined_short", &["-4h"]).view(View::Help)
+        .stdout(
+            &[Why::JoinedShort],
+            &[],
+            &[
+                "<HELP>",
+            ],
+        )
+        .stderr(
+            &[Why::JoinedShort],
+            &[
+                "Terminated due to error: flag provided but not defined: -4h",
+            ],
+            &[],
+        )
+        .exit(&[Why::JoinedShort], 1, 0),
     ]
 }
 
@@ -641,14 +629,6 @@ fn numbers() -> Vec<Case> {
             &["--duration", "1", "--server", "1", "--json", "--concurrent", "0"],
         ),
         listed("concurrent_neg", SERVERS, &["--concurrent", "-1", "--list"])
-        .stdout(
-            &[Why::NumbersRefused],
-            &[],
-            &[
-                "Incorrect Usage: invalid value \"-1\" for flag -concurrent: value out of range",
-                "",
-            ],
-        )
         .stderr(
             &[Why::NumbersRefused],
             &[
@@ -666,10 +646,7 @@ fn numbers() -> Vec<Case> {
                 "1: Fixture Live (http://127.0.0.1:<LIVE>/)  [Sponsor: Fixture Sponsor @ https://example.org]",
                 "2: Fixture Dead (http://127.0.0.1:<DEAD>/) ",
             ],
-            &[
-                "Incorrect Usage: invalid value \"-1\" for flag -fwmark: value out of range",
-                "",
-            ],
+            &[],
         )
         .stderr(
             &[Why::NumbersRefused],
@@ -1129,6 +1106,26 @@ fn texts() -> Vec<Case> {
             ],
         ),
         case("version", &["--version"]).view(View::Version)
+        .stdout(
+            &[Why::VersionUrl],
+            &[
+                "https://github.com/librespeed/speedtest-cli",
+            ],
+            &[
+                "https://github.com/librespeed/speedtest-cli-rust",
+            ],
+        ),
+        case("version_v", &["-v"]).view(View::Version)
+        .stdout(
+            &[Why::VersionUrl],
+            &[
+                "https://github.com/librespeed/speedtest-cli",
+            ],
+            &[
+                "https://github.com/librespeed/speedtest-cli-rust",
+            ],
+        ),
+        case("version_upper_v", &["-V"]).view(View::Version)
         .stdout(
             &[Why::VersionUrl],
             &[

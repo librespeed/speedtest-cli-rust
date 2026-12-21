@@ -40,7 +40,7 @@ pub struct Cli {
     pub help: Option<bool>,
 
     /// Show the version number and exit
-    #[arg(long)]
+    #[arg(long, short = 'v', visible_short_alias = 'V')]
     pub version: bool,
 
     /// Force IPv4 only
@@ -295,9 +295,9 @@ impl Cli {
 /// The Go client's wording for the usage errors people commonly make, or
 /// `None` for the rest, which keep clap's own message.
 ///
-/// The Go client prints these after `Incorrect Usage:` on stdout and again
-/// after `Terminated due to error:` on stderr. Scripts wrapping either client
-/// show that last line to the user, so the common cases read the same.
+/// The Go client prints these after `Terminated due to error:` on stderr.
+/// Scripts wrapping either client show that line to the user, so the common
+/// cases read the same.
 pub fn go_usage_error(e: &clap::Error) -> Option<String> {
     use clap::error::{ContextKind, ContextValue, ErrorKind};
 

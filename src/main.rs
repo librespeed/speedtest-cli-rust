@@ -3,7 +3,7 @@
 use clap::Parser;
 
 use librespeed_cli::cli::{self, Cli};
-use librespeed_cli::{output, speedtest, write_out};
+use librespeed_cli::{output, speedtest};
 
 #[tokio::main]
 async fn main() {
@@ -11,10 +11,8 @@ async fn main() {
         Ok(cli) => cli,
         Err(e) => {
             // The usual mistakes are reported the way the Go client reports
-            // them: the usage line on stdout, then the reason as the last line
-            // on stderr, which is the line a wrapping script shows.
+            // them, in one line on stderr, which a wrapping script shows.
             if let Some(message) = cli::go_usage_error(&e) {
-                write_out!("Incorrect Usage: {message}\n\n");
                 output::fatal(format!("Terminated due to error: {message}"));
             }
             let _ = e.print();
