@@ -17,8 +17,24 @@ const PING_INTERVAL: Duration = Duration::from_secs(1);
 /// pro-bing's payload size, so both clients put the same thing on the wire.
 const PAYLOAD: [u8; 24] = [0; 24];
 
-/// Resolves a hostname to a single address of the requested family.
-pub async fn resolve_host(host: &str, family: IpFamily) -> anyhow::Result<IpAddr> {
+/// The family to look a ping target up in: with a source address and no family
+/// asked for, the one of the source, because only that can be pinged from it.
+fn target_family(family: IpFamily, source: Option<IpAddr>) -> IpFamily {
+    match (family, source) {
+        (IpFamily::Any, Some(IpAddr::V4(_))) => IpFamily::V4,
+        (IpFamily::Any, Some(IpAddr::V6(_))) => IpFamily::V6,
+        _ => family,
+    }
+}
+
+/// Resolves a hostname to a single address of the requested family that can be
+/// pinged from `source`.
+pub async fn resolve_host(
+    host: &str,
+    family: IpFamily,
+    source: Option<IpAddr>,
+) -> anyhow::Result<IpAddr> {
+    let family = target_family(family, source);
     let addrs = crate::http::connector::resolve(host, 0, family).await?;
     addrs
         .first()
@@ -38,10 +54,12 @@ pub async fn icmp_rtts(
 
     let mut builder = Config::builder().kind(kind);
     if let Some(src) = source {
-        // Binding only works when the source matches the target's family.
-        if src.is_ipv4() == target.is_ipv4() {
-            builder = builder.bind(SocketAddr::new(src, 0));
+        // An echo sent without the bind would leave from an address the user
+        // did not choose.
+        if src.is_ipv4() != target.is_ipv4() {
+            anyhow::bail!("source address family does not match destination");
         }
+        builder = builder.bind(SocketAddr::new(src, 0));
     }
     if let Some(iface) = interface {
         builder = builder.interface(iface);
@@ -101,6 +119,49 @@ pub fn compute_jitter(pings: &[f64]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_source_address_picks_the_family_of_the_target() {
+        let v4 = Some("192.0.2.1".parse().unwrap());
+        let v6 = Some("2001:db8::1".parse().unwrap());
+        assert_eq!(target_family(IpFamily::Any, v4), IpFamily::V4);
+        assert_eq!(target_family(IpFamily::Any, v6), IpFamily::V6);
+        assert_eq!(target_family(IpFamily::Any, None), IpFamily::Any);
+        assert_eq!(target_family(IpFamily::V4, None), IpFamily::V4);
+        assert_eq!(target_family(IpFamily::V6, v6), IpFamily::V6);
+    }
+
+    #[tokio::test]
+    async fn a_target_is_resolved_in_the_family_of_the_source() {
+        for (host, same, other) in [
+            ("127.0.0.1", "192.0.2.1", "::1"),
+            ("::1", "::1", "192.0.2.1"),
+        ] {
+            let resolve = |source: &str| {
+                let source = Some(source.parse().unwrap());
+                resolve_host(host, IpFamily::Any, source)
+            };
+            assert_eq!(resolve(same).await.unwrap().to_string(), host);
+            assert!(resolve(other).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_source_of_the_other_family_is_an_error() {
+        for (target, source) in [("::1", "127.0.0.1"), ("127.0.0.1", "::1")] {
+            let result = icmp_rtts(
+                target.parse().unwrap(),
+                1,
+                Some(source.parse().unwrap()),
+                None,
+            )
+            .await;
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "source address family does not match destination"
+            );
+        }
+    }
 
     #[test]
     fn jitter_is_zero_for_short_series() {

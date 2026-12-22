@@ -316,7 +316,7 @@ impl Server {
             .host_str()
             .ok_or_else(|| anyhow::anyhow!("server URL has no host"))?;
 
-        let target = match resolve_host(host, family).await {
+        let target = match resolve_host(host, family, source).await {
             Ok(t) => t,
             Err(e) => {
                 write_debug!(out, "Failed to resolve ping target: {e}\n");

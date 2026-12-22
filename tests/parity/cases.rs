@@ -88,6 +88,9 @@ pub const UNEXERCISED: &[&str] = &[
     // tests/integration.rs runs a POSIX rule.
     "**A POSIX rule in `TZ` sets the clock.**",
     "**Go's command line quirks are not copied.**",
+    // Needs ICMP and a server with an IPv6 address, which the runner may lack.
+    // The tests of src/ping.rs cover the choice of the family.
+    "**An IPv6 `--source` pings over ICMP.**",
     // The pinned Go client does not look where an upload URL redirects, so
     // no case here can set the two rules side by side.
     // `same_server_keeps_the_host_and_port_and_may_move_to_https` in
