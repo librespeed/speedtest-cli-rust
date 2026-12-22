@@ -181,6 +181,9 @@ deliberately different.
   `127.0.0.1:8080/` makes it reject the whole list.
 - **`--interface` works on macOS** through `IP_BOUND_IF`. Go binds interfaces
   on Linux only. `--fwmark` stays Linux-only (`SO_MARK`).
+- **An IPv6 `--source` pings over ICMP.** The target is looked up in the family
+  of the source address. Go takes an IPv4 address of the server first, cannot
+  send to it from an IPv6 source and uses HTTP pings instead.
 - **Numbers the Go client cannot act on are refused.** A negative value,
   a duration or timeout past the `time.Duration` range, and a count, size or
   mark past 32 bits are out of range. A negative `--server` or `--exclude`
