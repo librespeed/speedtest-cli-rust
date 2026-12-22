@@ -37,6 +37,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --verbose
       - run: cargo test --verbose
+      # On macOS native-tls is the system TLS, not OpenSSL.
+      - if: matrix.os == 'macos-latest'
+        run: cargo test --no-default-features --features native-tls,http2 --test alpn --verbose
       # The default backend without HTTP/2, which no other job tests.
       - if: matrix.os == 'ubuntu-latest'
         run: cargo test --no-default-features --features rustls-tls --verbose

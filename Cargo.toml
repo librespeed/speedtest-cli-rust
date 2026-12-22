@@ -117,7 +117,8 @@ time = { version = "0.3", default-features = false, features = ["std"] }
 # dependency tree through url, so this adds no crate, only a direct edge.
 icu_properties = "2.2"
 serde_json = "1"
-# The TLS server in tests/alpn.rs, so ALPN is checked with either backend.
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+# The TLS server in tests/alpn.rs, so ALPN is checked with either backend. With
+# TLS 1.2, because the system TLS native-tls uses on macOS has no TLS 1.3.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 # Paused clock for the connection racing tests.
 tokio = { version = "1", features = ["test-util"] }
