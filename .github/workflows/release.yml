@@ -183,6 +183,9 @@ jobs:
 
   release:
     name: Publish release
+    # Tag pushes only. A workflow_dispatch run would replace the binaries of a
+    # release that is already out, so it leaves them as artifacts of the run.
+    if: github.event_name == 'push'
     needs: [resolve, build]
     runs-on: ubuntu-latest
     permissions:
@@ -202,13 +205,12 @@ jobs:
 
       # The binaries were built from the commit resolve pinned. If the tag
       # has been moved since, a release cut here would carry them under a
-      # tag that now names something else. This holds for a manual rebuild
-      # too, where the event's own commit is not the tag's.
+      # tag that now names something else.
       - name: Check the tag still points at this commit
         env:
           GH_TOKEN: ${{ github.token }}
         run: .github/scripts/check-tag-target.sh
-          "${{ github.event.inputs.tag || github.ref_name }}"
+          "${{ github.ref_name }}"
           "${{ needs.resolve.outputs.source }}"
 
       - name: Collect checksums
@@ -219,7 +221,7 @@ jobs:
 
       - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
-          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          tag_name: ${{ github.ref_name }}
           generate_release_notes: true
           files: |
             dist/*.tar.gz

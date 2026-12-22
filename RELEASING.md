@@ -111,7 +111,8 @@ one chain and stops at the first step that fails:
    crates.io for a publishing token, through Trusted Publishing.
 
 Running the workflow by hand rebuilds the binaries for a tag that is already
-out; that path never publishes.
+out and leaves them as artifacts of the run. It changes neither the GitHub
+release nor crates.io.
 
 The tag is checked again before the GitHub release is cut and once more
 immediately before the upload, because a run takes long enough for a tag to
