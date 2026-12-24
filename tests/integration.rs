@@ -295,6 +295,153 @@ fn csv_header_matches_the_go_implementation() {
     );
 }
 
+/// Every way of running that prints something to stdout, without a transfer.
+#[cfg(unix)]
+fn printing_runs(list: &str) -> Vec<Vec<&str>> {
+    let measure = [
+        "--local-json",
+        list,
+        "--server",
+        "1",
+        "--no-icmp",
+        "--no-download",
+        "--no-upload",
+    ];
+    let mut runs = vec![
+        vec!["--help"],
+        vec!["--version"],
+        vec!["--csv-header"],
+        vec!["--local-json", list, "--list"],
+    ];
+    for mode in ["--json", "--json-stream", "--csv", "--simple"] {
+        let mut args = measure.to_vec();
+        args.push(mode);
+        runs.push(args);
+    }
+    runs
+}
+
+// A run whose output could not be written, such as to a full disk, does not
+// pass for a success. A file that may not grow refuses every write, and so
+// does one that is open for reading only.
+#[cfg(unix)]
+#[test]
+fn lost_output_fails_the_run() {
+    use std::os::unix::process::CommandExt as _;
+
+    let backend = MockBackend::start();
+    let list = backend.server_list("lost-output");
+    let file = list.with_extension("out");
+    std::fs::write(&file, "").expect("create the output file");
+    for args in printing_runs(list.to_str().unwrap()) {
+        for read_only in [false, true] {
+            let stdout = std::fs::File::options()
+                .read(read_only)
+                .write(!read_only)
+                .open(&file)
+                .expect("open the output file");
+            let mut command = Command::new(BIN);
+            command.args(&args).stdout(stdout);
+            // SAFETY: the closure makes two calls that are safe between fork
+            // and exec and touches no memory of the test's.
+            unsafe {
+                command.pre_exec(|| {
+                    // The write then fails instead of ending the process.
+                    libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                    let none = libc::rlimit {
+                        rlim_cur: 0,
+                        rlim_max: 0,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_FSIZE, &none) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let out = command.output().expect("run librespeed-cli");
+
+            let case = format!("{args:?}, read only: {read_only}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{case}: {stderr}");
+            let reasons = stderr
+                .matches("Terminated due to error: cannot write the output: ")
+                .count();
+            assert_eq!(reasons, 1, "{case}: {stderr}");
+        }
+    }
+}
+
+/// Lets a client that is about to start write its `fd` into a pipe that nobody
+/// reads, with SIGPIPE blocked or not.
+///
+/// The pipe is made between fork and exec, so that no client that another test
+/// starts at the same time inherits the reader and keeps it open.
+#[cfg(unix)]
+fn write_to_nobody(fd: libc::c_int, blocked: bool) -> std::io::Result<()> {
+    // SAFETY: the calls are safe between fork and exec and get memory of this
+    // function only.
+    unsafe {
+        let mut pipe = [0; 2];
+        if libc::pipe(pipe.as_mut_ptr()) == -1 || libc::dup2(pipe[1], fd) == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        libc::close(pipe[0]);
+        libc::close(pipe[1]);
+        if blocked {
+            let mut signals = std::mem::zeroed();
+            libc::sigemptyset(&mut signals);
+            libc::sigaddset(&mut signals, libc::SIGPIPE);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &signals, std::ptr::null_mut());
+        }
+    }
+    Ok(())
+}
+
+// `librespeed-cli --list | head -1` ends the way it does for the Go client
+// and other command line tools, without a message. So does a run whose stderr
+// nobody reads, and one started with SIGPIPE blocked.
+#[cfg(unix)]
+#[test]
+fn a_reader_that_went_away_ends_the_run_quietly() {
+    use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+
+    let backend = MockBackend::start();
+    let list = backend.server_list("closed-pipe");
+    let list = list.to_str().unwrap();
+    let mut runs: Vec<_> = printing_runs(list)
+        .into_iter()
+        .map(|args| (args, libc::STDOUT_FILENO))
+        .collect();
+    // The last two are usage errors, one in Go's words and one in clap's.
+    for args in [
+        vec!["--local-json", list, "--list"],
+        vec!["--bogus"],
+        vec!["--json=foo"],
+    ] {
+        runs.push((args, libc::STDERR_FILENO));
+    }
+    for (args, fd) in runs {
+        for blocked in [false, true] {
+            let mut command = Command::new(BIN);
+            command.args(&args);
+            // SAFETY: see `write_to_nobody`.
+            unsafe { command.pre_exec(move || write_to_nobody(fd, blocked)) };
+            let out = command.output().expect("run librespeed-cli");
+
+            let case = format!("{args:?}, descriptor {fd} closed, blocked: {blocked}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.signal(),
+                Some(libc::SIGPIPE),
+                "{case}: {} {stderr}",
+                out.status
+            );
+            assert!(out.stdout.is_empty(), "{case}: {}", stdout_of(&out));
+            assert!(!stderr.contains("Terminated"), "{case}: {stderr}");
+        }
+    }
+}
+
 #[test]
 fn list_renders_id_name_url_and_sponsor() {
     let backend = MockBackend::start();

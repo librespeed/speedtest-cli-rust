@@ -11,7 +11,7 @@ use crate::compare::View;
 
 /// The commit of librespeed/speedtest-cli the expectations were recorded
 /// against. CI builds exactly this one; keep `.github/workflows/ci.yml` in step.
-pub const GO_COMMIT: &str = "ff9935035d26300bee22e5fcf176b708eb66a12e";
+pub const GO_COMMIT: &str = "21eab14c6040d958737b2a23e09d3c240a8ebac5";
 
 /// Why a difference is there: the words of README.md that explain it, so a
 /// difference nobody documented cannot be declared.
@@ -782,12 +782,14 @@ fn delimiters() -> Vec<Case> {
         listed("csv_delim_quote", SERVERS, &["--csv-delimiter", "\"", "--csv-header"])
         .stderr(
             &[Why::CsvDelimiter],
-            &[],
+            &[
+                "Error generating CSV report: csv: invalid field or comment delimiter",
+                "Terminated due to error: csv: invalid field or comment delimiter",
+            ],
             &[
                 "Terminated due to error: --csv-delimiter must be a single ASCII character other than '\"', got \"\\\"\"",
             ],
-        )
-        .exit(&[Why::CsvDelimiter], 0, 1),
+        ),
         no_transfer(
             "csv_delim_quote_rows",
             SERVERS,
@@ -797,12 +799,12 @@ fn delimiters() -> Vec<Case> {
             &[Why::CsvDelimiter],
             &[
                 "Error generating CSV report: csv: invalid field or comment delimiter",
+                "Terminated due to error: csv: invalid field or comment delimiter",
             ],
             &[
                 "Terminated due to error: --csv-delimiter must be a single ASCII character other than '\"', got \"\\\"\"",
             ],
-        )
-        .exit(&[Why::CsvDelimiter], 0, 1),
+        ),
     ]
 }
 

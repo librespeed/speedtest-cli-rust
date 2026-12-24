@@ -410,14 +410,14 @@ pub async fn do_speed_test(
     if cli.csv {
         match report::csv_rows(&reps_csv, delimiter) {
             Ok(s) => write_out!("{s}"),
-            Err(e) => write_error!("Error generating CSV report: {e}\n"),
+            Err(e) => return Err(report_failure("Error generating CSV report", e)),
         }
     } else if cli.json_stream {
         // The reports are the same array --json prints, wrapped as the final
         // event so a consumer needs one parser for the whole stream.
         match report::to_go_json(&reps_json) {
             Ok(s) => out.stream_event(&format!(r#"{{"event":"result","reports":{s}}}"#)),
-            Err(e) => write_error!("Error generating JSON report: {e}\n"),
+            Err(e) => return Err(report_failure("Error generating JSON report", e.into())),
         }
     } else if cli.json {
         match report::to_go_json(&reps_json) {
@@ -425,7 +425,7 @@ pub async fn do_speed_test(
             // ends mid-line makes a shell prompt land on top of it and leaves
             // line-oriented tools with an unterminated last line.
             Ok(s) => write_out!("{s}\n"),
-            Err(e) => write_error!("Error generating JSON report: {e}\n"),
+            Err(e) => return Err(report_failure("Error generating JSON report", e.into())),
         }
     }
 

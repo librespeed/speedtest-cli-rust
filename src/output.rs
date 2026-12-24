@@ -7,9 +7,11 @@
 //!   - debug mode: enables verbose debug output (for --debug)
 //!
 //! Which of these a run wants is an `Output` value the caller passes down,
-//! not process-wide state.
+//! not process-wide state. The one thing kept for the process is the first
+//! failed write to its stdout, which says nothing about what to print.
 
 use std::io::{IsTerminal, Write};
+use std::sync::Mutex;
 
 /// What a run prints: which of its messages are written, and where.
 ///
@@ -66,16 +68,68 @@ pub fn ui_is_terminal() -> bool {
 pub fn _out(args: std::fmt::Arguments<'_>) {
     let stdout = std::io::stdout();
     let mut lock = stdout.lock();
-    let _ = lock.write_fmt(args);
-    let _ = lock.flush();
+    keep_out_error(lock.write_fmt(args).and_then(|()| lock.flush()));
+}
+
+/// The first failed write to stdout.
+static OUT_ERROR: Mutex<Option<std::io::Error>> = Mutex::new(None);
+
+/// Takes in how a write to stdout went, for `out_error`.
+pub fn keep_out_error(written: std::io::Result<()>) {
+    #[cfg(unix)]
+    let written = written.and_then(|()| is_writable(libc::STDOUT_FILENO));
+    if let Err(e) = written {
+        end_on_closed_pipe(&e);
+        OUT_ERROR.lock().unwrap().get_or_insert(e);
+    }
+}
+
+/// Ends the process at once and without a message where a write failed with
+/// `e` because the reader has gone away, such as `head`. That is how the Go
+/// client and other command line tools end.
+#[cfg_attr(not(unix), allow(unused_variables))]
+pub fn end_on_closed_pipe(e: &std::io::Error) {
+    #[cfg(unix)]
+    if e.kind() == std::io::ErrorKind::BrokenPipe {
+        // Rust ignores the signal, which the sockets need, and the program
+        // that started this one can have left it blocked.
+        // SAFETY: libc calls that take no pointer but that of the set here.
+        unsafe {
+            let mut signals = std::mem::zeroed();
+            libc::sigemptyset(&mut signals);
+            libc::sigaddset(&mut signals, libc::SIGPIPE);
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &signals, std::ptr::null_mut());
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            libc::raise(libc::SIGPIPE);
+        }
+    }
+}
+
+/// Fails for a descriptor that is closed or open for reading only. std takes
+/// a write to such a stdout for a success.
+#[cfg(unix)]
+fn is_writable(fd: libc::c_int) -> std::io::Result<()> {
+    // SAFETY: a libc call that takes no pointers.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags == -1 || flags & libc::O_ACCMODE == libc::O_RDONLY {
+        return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+    }
+    Ok(())
+}
+
+/// The first error of writing to stdout. The data is what the program was run
+/// for, so a run that lost some of it is not a success.
+pub fn out_error() -> Option<std::io::Error> {
+    OUT_ERROR.lock().unwrap().take()
 }
 
 #[doc(hidden)]
 pub fn _err(args: std::fmt::Arguments<'_>) {
     let stderr = std::io::stderr();
     let mut lock = stderr.lock();
-    let _ = lock.write_fmt(args);
-    let _ = lock.flush();
+    if let Err(e) = lock.write_fmt(args).and_then(|()| lock.flush()) {
+        end_on_closed_pipe(&e);
+    }
 }
 
 /// Writes formatted data to stdout.
@@ -229,6 +283,8 @@ pub fn fatal(msg: impl std::fmt::Display) -> ! {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::is_writable;
     use super::{is_format_char, is_hostile, sanitize};
     use icu_properties::props::{DefaultIgnorableCodePoint, GeneralCategory as Gc};
     use icu_properties::{CodePointMapData, CodePointSetData};
@@ -393,5 +449,24 @@ mod tests {
     fn sanitizing_twice_changes_nothing_more() {
         let once = sanitize("a\x1b[0m\u{202e}b\u{e0041}\u{ad}");
         assert_eq!(sanitize(&once), once);
+    }
+
+    // The client itself never has a closed stdout. std opens /dev/null in its
+    // place when the process starts.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_descriptor_open_for_writing_is_writable() {
+        use std::os::fd::AsRawFd as _;
+
+        let null = |write: bool| {
+            let file = std::fs::File::options()
+                .read(!write)
+                .write(write)
+                .open("/dev/null");
+            file.unwrap()
+        };
+        assert!(is_writable(null(true).as_raw_fd()).is_ok());
+        assert!(is_writable(null(false).as_raw_fd()).is_err());
+        assert!(is_writable(-1).is_err());
     }
 }
