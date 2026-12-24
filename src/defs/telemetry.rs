@@ -153,7 +153,9 @@ impl TelemetryServer {
         Ok(crate::util::url_join_path(&base, &self.path))
     }
 
-    /// The share link URL, which always carries a trailing slash.
+    /// The share link URL, which always carries a trailing slash. The link is
+    /// meant to be passed on, so the user, password and query of the server
+    /// URL stay out of it.
     pub fn get_share(&self) -> anyhow::Result<Url> {
         let base = Url::parse(&self.server)
             .with_context(|| format!("invalid telemetry server URL: {}", self.server))?;
@@ -165,6 +167,11 @@ impl TelemetryServer {
         };
         let mut u = base;
         u.set_path(&joined);
+        u.set_query(None);
+        u.set_fragment(None);
+        // These fail only for a URL without a host, which has neither.
+        let _ = u.set_username("");
+        let _ = u.set_password(None);
         Ok(u)
     }
 }
@@ -183,6 +190,35 @@ mod tests {
             .unwrap()
             .assume_offset(offset);
         log_stamp(t)
+    }
+
+    /// The share link is passed on to other people. The URL the results go to
+    /// is built from the whole server URL, and its credentials are left out
+    /// only when the request is sent.
+    #[test]
+    fn the_share_link_leaves_out_the_credentials() {
+        const SECRET: &str = "https://user:password@example.com:8443/speed?key=secret#part";
+        for (server, path, share) in [
+            (
+                "https://example.com",
+                "https://example.com/results/telemetry.php",
+                "https://example.com/results/",
+            ),
+            (
+                SECRET,
+                "https://user:password@example.com:8443/speed/results/telemetry.php?key=secret#part",
+                "https://example.com:8443/speed/results/",
+            ),
+        ] {
+            let server = TelemetryServer {
+                server: server.to_string(),
+                path: "/results/telemetry.php".to_string(),
+                share: "/results/".to_string(),
+                ..TelemetryServer::default()
+            };
+            assert_eq!(server.get_path().unwrap().as_str(), path);
+            assert_eq!(server.get_share().unwrap().as_str(), share);
+        }
     }
 
     #[test]
