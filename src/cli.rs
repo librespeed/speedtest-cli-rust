@@ -1,5 +1,8 @@
 //! Command line interface definition.
 
+use std::path::PathBuf;
+
+use clap::builder::{OsStringValueParser, TypedValueParser};
 use clap::{ArgAction, Parser};
 
 /// Go's `time.Duration` counts nanoseconds in an int64, so a second count
@@ -171,8 +174,9 @@ pub struct Cli {
 
     /// Use the specified CA certificate PEM bundle file instead
     /// of the system certificate trust store
-    #[arg(long = "ca-cert")]
-    pub ca_cert: Option<std::path::PathBuf>,
+    // clap's own parser for paths refuses an empty one.
+    #[arg(long = "ca-cert", value_parser = OsStringValueParser::new().map(PathBuf::from))]
+    pub ca_cert: Option<PathBuf>,
 
     /// Skip verifying SSL certificate for HTTPS connections (self-signed certs)
     #[arg(long = "skip-cert-verify")]
@@ -230,6 +234,28 @@ pub struct Cli {
 }
 
 impl Cli {
+    /// Drops the values that are empty. The Go client takes such an option for
+    /// one that was not given, and a script passes it where a setting of its
+    /// own is not set.
+    pub fn without_empty_values(mut self) -> Self {
+        for value in [
+            &mut self.server_json,
+            &mut self.local_json,
+            &mut self.source,
+            &mut self.interface,
+            &mut self.telemetry_json,
+            &mut self.telemetry_level,
+            &mut self.telemetry_server,
+            &mut self.telemetry_path,
+            &mut self.telemetry_share,
+            &mut self.telemetry_extra,
+        ] {
+            value.take_if(|value| value.is_empty());
+        }
+        self.ca_cert.take_if(|path| path.as_os_str().is_empty());
+        self
+    }
+
     /// True when any output mode that suppresses the interactive UI is active.
     pub fn silent(&self) -> bool {
         self.simple || self.json || self.csv || self.json_stream
@@ -319,6 +345,29 @@ mod tests {
         );
         let cli = Cli::try_parse_from(["librespeed-cli", "--server", "-1"]).unwrap();
         assert_eq!(cli.server, vec![-1]);
+    }
+
+    #[test]
+    fn an_empty_value_counts_as_not_given() {
+        let empty = [
+            "--server-json=",
+            "--local-json=",
+            "--source=",
+            "--interface=",
+            "--ca-cert=",
+            "--telemetry-json=",
+            "--telemetry-level=",
+            "--telemetry-server=",
+            "--telemetry-path=",
+            "--telemetry-share=",
+            "--telemetry-extra=",
+        ];
+        let options = |args: &[&str]| {
+            let args = [&["librespeed-cli"], args].concat();
+            let cli = Cli::try_parse_from(args).unwrap();
+            format!("{:?}", cli.without_empty_values())
+        };
+        assert_eq!(options(&empty), options(&[]));
     }
 
     #[test]

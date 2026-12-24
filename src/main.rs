@@ -26,7 +26,7 @@ async fn main() {
         }
     };
 
-    if let Err(e) = speedtest::run(&cli).await {
+    if let Err(e) = speedtest::run(&cli.without_empty_values()).await {
         // The whole chain, so the underlying cause (DNS failure, refused
         // connection, ...) is visible, after the Go client's prefix.
         output::fatal(format!(

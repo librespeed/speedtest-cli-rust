@@ -598,6 +598,8 @@ fn go_io(e: &std::io::Error) -> String {
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser as _;
+
     use super::*;
 
     fn server(id: i64, url: &str) -> Server {
@@ -680,6 +682,43 @@ mod tests {
         let err =
             preprocess_servers(servers, ForceScheme::Nothing, &[], &[99, 98], true).unwrap_err();
         assert_eq!(err.to_string(), "specified server(s) not found: [99 98]");
+    }
+
+    /// The results go where they go without the empty options, be that nowhere,
+    /// the default server or one of the user's own.
+    #[test]
+    fn empty_telemetry_options_do_not_change_where_the_results_go() {
+        const DEFAULT: Option<&str> = Some("https://librespeed.org/results/telemetry.php");
+        const OWN: Option<&str> = Some("https://speed.example/results/telemetry.php");
+        let file = std::env::temp_dir().join(format!("librespeed-own-{}", std::process::id()));
+        std::fs::write(&file, r#"{"server":"https://speed.example"}"#).unwrap();
+        let own_file = format!("--telemetry-json={}", file.display());
+
+        for (given, target) in [
+            (&[][..], None),
+            (&["--telemetry-extra=hello"], None),
+            (&["--share", "--telemetry-level=disabled"], None),
+            (&["--share"], DEFAULT),
+            (&["--telemetry-level=basic"], DEFAULT),
+            (&["--telemetry-server=https://speed.example"], OWN),
+            (&[own_file.as_str()], OWN),
+        ] {
+            // An option can be given only once.
+            let empty: Vec<String> = ["json", "level", "server", "path", "share", "extra"]
+                .map(|name| format!("--telemetry-{name}="))
+                .into_iter()
+                .filter(|option| !given.iter().any(|arg| arg.starts_with(option)))
+                .collect();
+            let empty: Vec<&str> = empty.iter().map(String::as_str).collect();
+            for added in empty.chunks(1).chain([&[][..], &empty]) {
+                let args = [&["librespeed-cli"], given, added].concat();
+                let cli = Cli::try_parse_from(&args).unwrap().without_empty_values();
+                let telemetry = resolve_telemetry(&cli).unwrap();
+                let sent_to = (telemetry.get_level() > 0).then(|| telemetry.get_path().unwrap());
+                assert_eq!(sent_to.as_ref().map(url::Url::as_str), target, "{args:?}");
+            }
+        }
+        std::fs::remove_file(file).unwrap();
     }
 
     #[cfg(unix)]
