@@ -40,7 +40,7 @@ impl BytesCounter {
         }
     }
 
-    /// Uses 1024 rather than 1000 as the base for derived units.
+    /// Makes `avg_humanize` count in 1024 instead of 1000.
     pub fn set_mebi(&mut self, mebi: bool) {
         self.mebi = mebi;
     }
@@ -115,10 +115,9 @@ impl BytesCounter {
         self.total() as f64 / secs
     }
 
-    /// Average megabits per second.
+    /// Average megabits per second, always of 1000000 bits.
     pub fn avg_mbps(&self) -> f64 {
-        let base = if self.mebi { 131072.0 } else { 125000.0 };
-        self.avg_bytes() / base
+        self.avg_bytes() / 125_000.0
     }
 
     /// Average rate rendered in bytes/kilobytes/megabytes/gigabytes per second
@@ -153,4 +152,25 @@ pub fn random_data(length: usize) -> Vec<u8> {
     let mut data = vec![0u8; length];
     rand::fill(&mut data[..]);
     data
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    // Mbps is the same unit with and without --mebibytes, which changes only
+    // the rate in bytes.
+    #[test]
+    fn mebibytes_do_not_change_mbps() {
+        for mebi in [false, true] {
+            let mut counter = BytesCounter::new();
+            counter.set_mebi(mebi);
+            *counter.start.lock().unwrap() = Some(Instant::now() - Duration::from_secs(60));
+            counter.add(12_500_000 * 60);
+
+            let mbps = counter.avg_mbps();
+            assert!((mbps - 100.0).abs() < 1.0, "mebi {mebi}: {mbps} Mbps");
+        }
+    }
 }

@@ -74,7 +74,7 @@ pub struct Cli {
     #[arg(long)]
     pub bytes: bool,
 
-    /// Use 1024 bytes as 1 kilobyte instead of 1000
+    /// With --bytes, use 1024 bytes as 1 kilobyte instead of 1000
     #[arg(long)]
     pub mebibytes: bool,
 
