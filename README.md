@@ -206,11 +206,9 @@ deliberately different.
   and HTTP/1.1, and `--help` says so. Go switches to HTTP/3 where a server
   advertises it.
 - **The report names what the probe ran over.** Its protocol and TLS come
-  from the connection that answered the probe. Go looks again after the
-  transfers, and if its listed host answered them over something else, it
-  prints `Protocol used by the test:` and reports that. Redirect answers count
-  there, so Go can report HTTP/1.1 without TLS for data that came over HTTP/2
-  and TLS.
+  from the connection that answered the probe. Go reports what the measured
+  data went over, and prints `Protocol used by the test:` when that is another
+  protocol, as it can be after a redirect to another host.
 - **`--http-version` also holds after a redirect.** A redirect to another host
   or port is followed over the version asked for. Go sends it over its
   default, so under `--http-version 1.1` a test redirected elsewhere can run
