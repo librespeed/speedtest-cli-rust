@@ -56,6 +56,7 @@ No telemetry is sent unless you ask for it. `--share`, `--telemetry-level` and
 the other `--telemetry-*` options upload your measurement, your public IP and
 your ISP details to a telemetry server — by default `librespeed.org`, or
 whichever server you point them at — and return a public link to the result.
+`--telemetry-extra` on its own uploads nothing.
 
 ## Supported versions
 
