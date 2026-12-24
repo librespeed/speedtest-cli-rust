@@ -1407,6 +1407,7 @@ fn help_carries_the_go_clients_option_texts() {
         "emit newline-delimited JSON events on stdout while the test runs",
         "or read from stdin with \"--local-json -\".",
         "network INTERFACE to bind to",
+        "With --bytes, use 1024 bytes as 1 kilobyte instead of 1000",
         "firewall mark to set on socket.",
         "Single character delimiter (CSV_DELIMITER) to use in CSV output.",
         "HTTP TIMEOUT in seconds.",

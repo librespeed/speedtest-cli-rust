@@ -570,8 +570,8 @@ fn multipart_form(fields: &[(&str, &str)]) -> (String, Bytes) {
 
 /// Renders a Mbps figure as a byte rate, for `--bytes --simple`.
 pub fn humanize_mbps(mbps: f64, use_mebi: bool) -> String {
-    let val = mbps / 8.0;
     let base: f64 = if use_mebi { 1024.0 } else { 1000.0 };
+    let val = mbps * 125_000.0 / base / base;
 
     if val < 1.0 {
         let kb = val * base;
@@ -593,10 +593,18 @@ mod tests {
 
     #[test]
     fn humanize_mbps_matches_go() {
-        assert_eq!(humanize_mbps(80.0, false), "10.00 MB/s");
-        assert_eq!(humanize_mbps(0.004, false), "500.00 bytes/s");
-        assert_eq!(humanize_mbps(0.08, false), "10.00 KB/s");
-        assert_eq!(humanize_mbps(80000.0, false), "10.00 GB/s");
+        for (mbps, mebi, want) in [
+            (100.0, false, "12.50 MB/s"),
+            (100.0, true, "11.92 MB/s"),
+            (4.0, false, "500.00 KB/s"),
+            (4.0, true, "488.28 KB/s"),
+            (0.004, false, "500.00 bytes/s"),
+            (0.004, true, "500.00 bytes/s"),
+            (10000.0, false, "1.25 GB/s"),
+            (10000.0, true, "1.16 GB/s"),
+        ] {
+            assert_eq!(humanize_mbps(mbps, mebi), want, "{mbps} Mbps, mebi {mebi}");
+        }
     }
 
     #[test]
