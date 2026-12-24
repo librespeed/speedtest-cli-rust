@@ -11,7 +11,7 @@ use crate::compare::View;
 
 /// The commit of librespeed/speedtest-cli the expectations were recorded
 /// against. CI builds exactly this one; keep `.github/workflows/ci.yml` in step.
-pub const GO_COMMIT: &str = "207d4ba9681b29f8b1b52c5b321ef5fc1a611d6a";
+pub const GO_COMMIT: &str = "6dafc84720b5affa062945f09dc41f984b21bdb1";
 
 /// Why a difference is there: the words of README.md that explain it, so a
 /// difference nobody documented cannot be declared.
