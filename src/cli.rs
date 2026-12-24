@@ -203,9 +203,9 @@ pub struct Cli {
     #[arg(long, alias = "verbose", hide = true)]
     pub debug: bool,
 
-    /// Load telemetry server settings from a JSON file. This
-    /// option overrides --telemetry-level, --telemetry-server,
-    /// --telemetry-path, and --telemetry-share. Implies --share
+    /// Load telemetry server settings from a JSON file.
+    /// --telemetry-level, --telemetry-server, --telemetry-path
+    /// and --telemetry-share override it. Implies --share
     #[arg(long = "telemetry-json")]
     pub telemetry_json: Option<String>,
 
@@ -227,7 +227,7 @@ pub struct Cli {
     pub telemetry_share: Option<String>,
 
     /// Send a custom message along with the telemetry results.
-    /// Implies --share
+    /// Does not imply --share
     #[arg(long = "telemetry-extra")]
     pub telemetry_extra: Option<String>,
 

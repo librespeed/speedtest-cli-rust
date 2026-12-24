@@ -304,20 +304,16 @@ fn resolve_telemetry(cli: &Cli) -> anyhow::Result<TelemetryServer> {
         })?;
     }
 
-    match &cli.telemetry_level {
-        Some(level) => {
-            if !defs::telemetry::LEVELS.contains(&level.as_str()) {
-                output::fatal(format!("Unsupported telemetry level: {level}"));
-            }
-            telemetry.level = level.clone();
-        }
-        None => {
-            if telemetry.level.is_empty() {
-                telemetry.level = DEFAULT_TELEMETRY_LEVEL.to_string();
-            }
-        }
+    // The options win over the file.
+    apply_default(
+        &mut telemetry.level,
+        &cli.telemetry_level,
+        DEFAULT_TELEMETRY_LEVEL,
+    );
+    // An unknown level would count as disabled and share nothing.
+    if !defs::telemetry::LEVELS.contains(&telemetry.level.as_str()) {
+        output::fatal(format!("Unsupported telemetry level: {}", telemetry.level));
     }
-
     apply_default(
         &mut telemetry.server,
         &cli.telemetry_server,

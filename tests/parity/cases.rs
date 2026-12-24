@@ -11,7 +11,7 @@ use crate::compare::View;
 
 /// The commit of librespeed/speedtest-cli the expectations were recorded
 /// against. CI builds exactly this one; keep `.github/workflows/ci.yml` in step.
-pub const GO_COMMIT: &str = "6dafc84720b5affa062945f09dc41f984b21bdb1";
+pub const GO_COMMIT: &str = "ff9935035d26300bee22e5fcf176b708eb66a12e";
 
 /// Why a difference is there: the words of README.md that explain it, so a
 /// difference nobody documented cannot be declared.
@@ -38,7 +38,6 @@ pub enum Why {
     ErrorCauses,
     NoHttp3,
     Http1Default,
-    HelpTypo,
     VersionUrl,
 }
 
@@ -67,7 +66,6 @@ impl Why {
             Why::ErrorCauses => "**Error causes use this client's libraries' words.**",
             Why::NoHttp3 => "**No HTTP/3 yet.**",
             Why::Http1Default => "**HTTP/1.1 by default.**",
-            Why::HelpTypo => "a typo corrected in `--telemetry-json`",
             Why::VersionUrl => "`--version` names this repository instead of the Go one",
         }
     }
@@ -1095,13 +1093,11 @@ fn texts() -> Vec<Case> {
     vec![
         case("help", &["--help"]).view(View::HelpOptions)
         .stdout(
-            &[Why::HelpTypo, Why::Http1Default, Why::NoHttp3],
+            &[Why::Http1Default, Why::NoHttp3],
             &[
-                "--telemetry-json: Load telemetry server settings from a JSON file. This options overrides --telemetry-level, --telemetry-server, --telemetry-path, and --telemetry-share. Implies --share",
                 "--http-version (default auto): HTTP VERSION for test servers: 1.1, 2, 3, or auto to switch to HTTP/3 when advertised and fall back if it fails. HTTP/3 needs https (see --secure) and is not used through an HTTP(S)_PROXY",
             ],
             &[
-                "--telemetry-json: Load telemetry server settings from a JSON file. This option overrides --telemetry-level, --telemetry-server, --telemetry-path, and --telemetry-share. Implies --share",
                 "--http-version (default 1.1): HTTP VERSION for test servers: 1.1, 2, or auto to use HTTP/2 where TLS negotiates it. HTTP/3 is not supported yet",
             ],
         ),

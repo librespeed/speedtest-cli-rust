@@ -504,6 +504,78 @@ fn telemetry_produces_a_share_link() {
     assert_eq!(backend.telemetry_hits.load(Ordering::Relaxed), 1);
 }
 
+// The options on the command line win over the file of --telemetry-json, and a
+// level neither of them may have ends the run before anything is measured.
+#[test]
+fn telemetry_options_override_the_file() {
+    let backend = MockBackend::start();
+    let list = backend.server_list("telemetry-options");
+    let file = std::env::temp_dir().join(format!(
+        "librespeed-cli-test-telemetry-{}.json",
+        backend.addr.port()
+    ));
+    let measure = [
+        "--local-json",
+        list.to_str().unwrap(),
+        "--server",
+        "1",
+        "--no-icmp",
+        "--no-download",
+        "--no-upload",
+        // A result meant for the default server must not leave this machine.
+        "--source",
+        "127.0.0.1",
+    ];
+
+    for (level, option, sent, error) in [
+        ("basic", None, 1, ""),
+        ("", None, 1, ""),
+        ("disabled", None, 0, ""),
+        ("disabled", Some("basic"), 1, ""),
+        ("basic", Some("disabled"), 0, ""),
+        ("Basic", None, 0, "Unsupported telemetry level: Basic\n"),
+        ("Basic", Some("basic"), 1, ""),
+        (
+            "basic",
+            Some("all"),
+            0,
+            "Unsupported telemetry level: all\n",
+        ),
+    ] {
+        let settings = format!(
+            r#"{{"telemetryLevel":"{level}","server":"{}"}}"#,
+            backend.url()
+        );
+        std::fs::write(&file, settings).expect("write telemetry settings");
+        let mut args = measure.to_vec();
+        args.extend(["--telemetry-json", file.to_str().unwrap()]);
+        if let Some(option) = option {
+            args.extend(["--telemetry-level", option]);
+        }
+
+        backend.telemetry_hits.store(0, Ordering::Relaxed);
+        let out = run(&args);
+
+        let case = format!("{level:?} in the file, option {option:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let hits = backend.telemetry_hits.load(Ordering::Relaxed);
+        assert_eq!(hits, sent, "{case}: {stderr}");
+        if error.is_empty() {
+            assert!(out.status.success(), "{case}: {stderr}");
+        } else {
+            assert_eq!(out.status.code(), Some(1), "{case}: {stderr}");
+            assert_eq!(stderr, error, "{case}");
+        }
+    }
+
+    // A message alone turns nothing on.
+    let mut args = measure.to_vec();
+    args.extend(["--telemetry-extra", "hello", "--simple"]);
+    let out = run(&args);
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+}
+
 /// The report's timestamp is on the clock `TZ` describes, and in UTC when it
 /// is empty or describes nothing the C library can read, as in the Go
 /// client. A POSIX rule is followed as in 1.2.1, where Go writes UTC. Each
@@ -1191,7 +1263,8 @@ fn help_carries_the_go_clients_option_texts() {
         "firewall mark to set on socket.",
         "Single character delimiter (CSV_DELIMITER) to use in CSV output.",
         "HTTP TIMEOUT in seconds.",
-        "This option overrides --telemetry-level",
+        "--telemetry-path and --telemetry-share override it. Implies --share",
+        "along with the telemetry results. Does not imply --share",
     ] {
         assert!(flat.contains(text), "missing from --help: {text}\n{flat}");
     }

@@ -134,7 +134,7 @@ filters.
 | Compared | Result |
 | --- | --- |
 | Reports and errors | Same: `--list`, `--csv-header`, `--simple`, `--csv`, `--json`, `--json-stream`, the `--debug` lines, usage errors, error lines and the exit status of a failed run |
-| `--help` | Every shared option reads the same, apart from a typo corrected in `--telemetry-json`. `--http-version` has its own default and says what this client supports |
+| `--help` | Every shared option reads the same. `--http-version` has its own default and says what this client supports |
 | Only here | `--version` names this repository instead of the Go one |
 
 ## Differences from the Go implementation
