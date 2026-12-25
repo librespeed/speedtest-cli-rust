@@ -11,7 +11,7 @@ use crate::compare::View;
 
 /// The commit of librespeed/speedtest-cli the expectations were recorded
 /// against. CI builds exactly this one; keep `.github/workflows/ci.yml` in step.
-pub const GO_COMMIT: &str = "6d760dfedaf9070a138a736b43776741f2da052b";
+pub const GO_COMMIT: &str = "346f3f6e15ee7f5804b6c3e99c92a54138d069e7";
 
 /// Why a difference is there: the words of README.md that explain it, so a
 /// difference nobody documented cannot be declared.
@@ -747,6 +747,14 @@ fn files() -> Vec<Case> {
 /// `--csv-delimiter` with values that are not one plain character.
 fn delimiters() -> Vec<Case> {
     vec![
+        // Column and server names that hold the delimiter are quoted.
+        listed("csv_delim_tab", SERVERS, &["--csv-delimiter", "\t", "--csv-header"]),
+        listed("csv_delim_space", SERVERS, &["--csv-delimiter", " ", "--csv-header"]),
+        no_transfer("csv_delim_space_rows", SERVERS, &["--csv", "--csv-delimiter", " "]),
+        listed("csv_delim_letter", SERVERS, &["--csv-delimiter", "e", "--csv-header"]),
+        // Both count as not given.
+        listed("csv_delim_empty", SERVERS, &["--csv-delimiter", "", "--csv-header"]),
+        listed("csv_delim_line_break", SERVERS, &["--csv-delimiter", "\n", "--csv-header"]),
         listed("csv_delim_multi", SERVERS, &["--csv-delimiter", ";;", "--csv-header"])
         .stdout(
             &[Why::CsvDelimiter],
