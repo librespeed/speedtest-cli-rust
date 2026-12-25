@@ -274,10 +274,11 @@ Without `LIBRESPEED_GO_BIN` the comparison is skipped and says why, so a plain
 `cargo test` passes. CI sets it.
 
 ```sh
-# GO_COMMIT is the commit tests/parity/cases.rs names.
+# GO_COMMIT is the commit tests/parity/cases.rs names. It is built with the Go
+# version its go.mod names, as in CI. Another one can print some output differently.
 git clone https://github.com/librespeed/speedtest-cli go-client
 git -C go-client checkout "$GO_COMMIT"
-(cd go-client && go build -o librespeed-go .)
+(cd go-client && GOTOOLCHAIN=go$(go list -m -f '{{.GoVersion}}') go build -o librespeed-go .)
 LIBRESPEED_GO_BIN=$PWD/go-client/librespeed-go cargo test --test parity
 ```
 
