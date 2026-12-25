@@ -13,12 +13,13 @@
 //!
 //! The Go binary is taken from `LIBRESPEED_GO_BIN`; without it the comparison
 //! is skipped, and only the harness's own tests run. Build it from the commit
-//! the expectations were recorded against:
+//! the expectations were recorded against, with the Go version its go.mod
+//! names, because another one can print some output differently:
 //!
 //! ```sh
 //! git clone https://github.com/librespeed/speedtest-cli go-client
 //! git -C go-client checkout 04206c048740d7163226a8a0c58ed9ac0374e877
-//! (cd go-client && go build -o librespeed-go .)
+//! (cd go-client && GOTOOLCHAIN=go$(go list -m -f '{{.GoVersion}}') go build -o librespeed-go .)
 //! LIBRESPEED_GO_BIN=$PWD/go-client/librespeed-go cargo test --test parity
 //! ```
 //!
