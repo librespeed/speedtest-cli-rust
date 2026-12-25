@@ -742,35 +742,83 @@ mod tests {
         );
     }
 
+    /// A server with another value in every field.
+    fn full_server() -> Value {
+        json!({
+            "id": 7, "name": "a", "server": "b", "dlURL": "c", "ulURL": "d", "pingURL": "e",
+            "getIpURL": "f", "sponsorName": "g", "sponsorURL": "h",
+        })
+    }
+
+    fn read(list: &str) -> Value {
+        let servers = parse_servers(list.as_bytes()).expect("should parse");
+        serde_json::to_value(servers).unwrap()
+    }
+
     // The Go client leaves what a null stands for empty and goes on.
     #[test]
     fn a_null_in_the_server_list_reads_as_empty() {
-        let full = json!({
-            "id": 7, "name": "a", "server": "b", "dlURL": "c", "ulURL": "d", "pingURL": "e",
-            "getIpURL": "f", "sponsorName": "g", "sponsorURL": "h",
-        });
-        let read = |list: Value| {
-            let servers = parse_servers(list.to_string().as_bytes()).expect("should parse");
-            serde_json::to_value(servers).unwrap()
-        };
+        let full = full_server();
         for key in full.as_object().unwrap().keys() {
             let (mut given, mut want) = (full.clone(), full.clone());
             given[key] = Value::Null;
             want[key] = if key == "id" { json!(0) } else { json!("") };
-            assert_eq!(read(json!([given, full])), json!([want, full]), "{key}");
+            let list = json!([given, full]).to_string();
+            assert_eq!(read(&list), json!([want, full]), "{key}");
         }
-        assert_eq!(read(json!([null, full])), json!([Server::default(), full]));
-        assert_eq!(read(json!(null)), json!([]));
+        let list = json!([null, full]).to_string();
+        assert_eq!(read(&list), json!([Server::default(), full]));
+        assert_eq!(read("null"), json!([]));
+    }
+
+    #[test]
+    fn a_key_of_the_server_list_matches_in_any_letter_case() {
+        let full = full_server();
+        for key in full.as_object().unwrap().keys() {
+            let (first, rest) = key.split_at(1);
+            for other in [
+                key.to_lowercase(),
+                key.to_uppercase(),
+                first.to_uppercase() + rest,
+                key.replace("URL", "Url"),
+            ] {
+                let mut given = full.clone();
+                let value = given.as_object_mut().unwrap().remove(key).unwrap();
+                given[&other] = value;
+                assert_eq!(read(&json!([given]).to_string()), json!([full]), "{other}");
+            }
+        }
+        // To Go the long s is an s, and the dotless i is not an i.
+        let servers = read("[{\"\u{17f}erver\":\"b\",\"\u{131}d\":7}]");
+        assert_eq!(servers[0]["server"], "b");
+        assert_eq!(servers[0]["id"], 0);
+    }
+
+    // To the Go client the last one counts, unless it is a null.
+    #[test]
+    fn a_repeated_key_of_the_server_list_is_read() {
+        for (server, id, name) in [
+            (r#"{"id":1,"id":2,"name":"a","name":"b"}"#, 2, "b"),
+            (r#"{"id":1,"ID":2,"name":"a","Name":"b"}"#, 2, "b"),
+            (r#"{"ID":1,"id":2,"Name":"a","name":"b"}"#, 2, "b"),
+            (r#"{"id":2,"Id":null,"name":"b","NAME":null}"#, 2, "b"),
+        ] {
+            let servers = read(&format!("[{server}]"));
+            assert_eq!(servers[0]["id"], id, "{server}");
+            assert_eq!(servers[0]["name"], name, "{server}");
+        }
     }
 
     #[test]
     fn a_server_list_that_go_refuses_is_refused() {
         for list in [
             r#"[{"name":5}]"#,
+            r#"[{"name":"x","Name":5}]"#,
             r#"[{"name":{}}]"#,
             r#"[{"id":"5"}]"#,
             r#"[{"id":5.0}]"#,
             r#"["x"]"#,
+            "[[1]]",
             r#"{"id":1}"#,
             "\u{feff}[]",
             "[{},]",
