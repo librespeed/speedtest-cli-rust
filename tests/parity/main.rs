@@ -82,6 +82,12 @@ const SERVER_LISTS: [(&str, &str); 8] = [
     ("bad.json", include_str!("../data/parity/bad.json")),
 ];
 
+/// A list with nulls, a Latin-1 letter and a character that is cut off. The
+/// lists above are UTF-8, so it is not among them.
+const ODD_LIST: &[u8] = b"[\
+{\"id\":1,\"name\":\"Telef\xf3nica\",\"server\":\"http://192.0.2.1/\",\"sponsorName\":\"cut \xe2\x82 off\",\"sponsorURL\":null},\
+{\"id\":null,\"name\":null,\"server\":\"http://192.0.2.2/\",\"dlURL\":null,\"sponsorName\":null,\"sponsorURL\":\"example.org\"}]";
+
 /// The fixtures and the directory of server lists pointing at them.
 struct World {
     dir: PathBuf,
@@ -126,6 +132,7 @@ impl World {
         for (name, template) in SERVER_LISTS {
             std::fs::write(world.dir.join(name), world.fill(template)).expect("write server list");
         }
+        std::fs::write(world.dir.join("servers-odd.json"), ODD_LIST).expect("write server list");
         world
     }
 

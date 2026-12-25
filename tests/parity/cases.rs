@@ -206,6 +206,7 @@ const SCHEMELESS_PORT: &str = "@FIX@/servers-schemeless-port.json";
 const HOSTILE: &str = "@FIX@/servers-hostile.json";
 const GARBLED: &str = "@FIX@/servers-garbled.json";
 const EMPTY: &str = "@FIX@/servers-empty.json";
+const ODD: &str = "@FIX@/servers-odd.json";
 
 /// Reaches the ping and the report without moving any data.
 const NO_TRANSFER: [&str; 6] = [
@@ -795,6 +796,7 @@ fn lists() -> Vec<Case> {
                 "<TS>,'=2+5+cmd|' /C calc'!A0,http://127.0.0.1:<LIVE>/,<NUM>,<NUM>,<NUM>,<NUM>,,127.0.0.1",
             ],
         ),
+        listed("odd_list", ODD, &["--list"]),
         listed("schemeless_list", SCHEMELESS, &["--list"])
         .stdout(
             &[Why::SchemeCase],

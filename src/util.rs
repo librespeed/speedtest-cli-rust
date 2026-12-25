@@ -1,5 +1,6 @@
 //! Small helpers shared across modules.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use url::Url;
@@ -117,6 +118,23 @@ pub fn go_duration(d: Duration) -> String {
     }
 }
 
+/// Reads bytes as text the way Go does: every byte that is not part of a UTF-8
+/// character becomes U+FFFD. `String::from_utf8_lossy` puts only one for a
+/// character that is cut off. Text that is UTF-8 is not copied.
+pub fn go_text(raw: &[u8]) -> Cow<'_, str> {
+    if let Ok(text) = std::str::from_utf8(raw) {
+        return Cow::Borrowed(text);
+    }
+    // U+FFFD takes three bytes.
+    let wrong: usize = raw.utf8_chunks().map(|c| c.invalid().len()).sum();
+    let mut text = String::with_capacity(raw.len() + 2 * wrong);
+    for chunk in raw.utf8_chunks() {
+        text.push_str(chunk.valid());
+        text.extend(chunk.invalid().iter().map(|_| char::REPLACEMENT_CHARACTER));
+    }
+    Cow::Owned(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,5 +196,23 @@ mod tests {
     fn go_duration_formats_like_go() {
         assert_eq!(go_duration(Duration::from_millis(1500)), "1.5s");
         assert_eq!(go_duration(Duration::from_micros(1500)), "1.5ms");
+    }
+
+    // One for one, as Go's JSON decoder does it.
+    #[test]
+    fn every_byte_that_is_not_utf8_is_replaced() {
+        for (raw, text) in [
+            (&b"Telef\xf3nica"[..], "Telef\u{fffd}nica"),
+            (b"cut \xe2\x82 off", "cut \u{fffd}\u{fffd} off"),
+            (
+                b"surrogate \xed\xa0\x80",
+                "surrogate \u{fffd}\u{fffd}\u{fffd}",
+            ),
+            (b"end\xc3", "end\u{fffd}"),
+        ] {
+            assert_eq!(go_text(raw), text);
+        }
+        let text = "\u{160}umperk";
+        assert!(matches!(go_text(text.as_bytes()), Cow::Borrowed(same) if same == text));
     }
 }
