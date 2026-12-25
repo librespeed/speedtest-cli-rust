@@ -192,7 +192,8 @@ deliberately different.
   such as `Error when fetching server list:`. The cause after them, a refused
   connection or a JSON syntax error, reads differently.
 - **A server URL's scheme keeps its case.** Go lowercases `HTTP://` when it
-  parses the list.
+  parses the list. It also percent-encodes letters that are not ASCII, and it
+  shows a missing address as `http:`, which is `http://` here.
 - **An upload redirect is compared as a parsed URL.** The upload follows a
   redirect that stays on the listed host and port. Go compares the two as
   written, so it refuses `http://example.com:80` redirecting to

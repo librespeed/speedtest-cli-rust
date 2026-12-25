@@ -15,6 +15,10 @@ const GARBAGE_LEN: usize = 2 * 1024 * 1024;
 /// timeout, with room for a slow runner.
 const STALL: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// A server list with a null and with a Latin-1 letter.
+const ODD_LIST: &[u8] =
+    b"[{\"id\":2,\"name\":\"Telef\xf3nica\",\"server\":\"http://192.0.2.1/\",\"sponsorName\":null}]";
+
 /// A mock LibreSpeed backend. Dropping it leaves the thread running; tests are
 /// short-lived processes, so that is fine.
 struct MockBackend {
@@ -204,6 +208,7 @@ fn handle(mut stream: TcpStream, telemetry_hits: Arc<AtomicUsize>) -> std::io::R
             telemetry_hits.fetch_add(1, Ordering::Relaxed);
             respond(&mut stream, b"id 4815162342", "text/plain")?
         }
+        ("GET", "/servers-odd.json") => respond(&mut stream, ODD_LIST, "application/json")?,
         ("GET", "/error-page.php") => error_page(&mut stream, "404 Not Found")?,
         ("GET", "/server-error.php") => error_page(&mut stream, "500 Internal Server Error")?,
         // A newer reason phrase than Go's, and a code with none: the error
@@ -1230,6 +1235,32 @@ fn an_unparseable_remote_list_is_retried_at_the_discovery_endpoint() {
         stderr.contains("\nError when fetching server list: "),
         "{stderr}"
     );
+}
+
+// The Go client reads such a list, from a file and from a server alike.
+#[test]
+fn a_server_list_with_a_null_and_a_wrong_byte_is_read() {
+    let backend = MockBackend::start();
+    let path = std::env::temp_dir().join(format!(
+        "librespeed-cli-test-odd-{}.json",
+        backend.addr.port()
+    ));
+    std::fs::write(&path, ODD_LIST).expect("write server list");
+
+    let url = format!("{}/servers-odd.json", backend.url());
+    for list in [
+        ["--local-json", path.to_str().unwrap()],
+        ["--server-json", &url],
+    ] {
+        let out = run(&[list[0], list[1], "--list"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{list:?}: {stderr}");
+        assert_eq!(
+            stdout_of(&out),
+            "2: Telef\u{fffd}nica (http://192.0.2.1/) \n",
+            "{list:?}"
+        );
+    }
 }
 
 // A step that fails mid-run is reported as the Go client reports it: the step

@@ -41,27 +41,39 @@ const SENDING_PROOF: Duration = Duration::from_millis(250);
 /// their size.
 const UPLOAD_CHUNK: usize = 16 * 1024;
 
-/// A speed test server, as described by the server list JSON.
+/// A speed test server, as described by the server list JSON. A field that is
+/// missing or null is empty.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Server {
-    #[serde(default)]
+    #[serde(deserialize_with = "or_default")]
     pub id: i64,
-    #[serde(default)]
+    #[serde(deserialize_with = "or_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "or_default")]
     pub server: String,
-    #[serde(rename = "dlURL", default)]
+    #[serde(rename = "dlURL", deserialize_with = "or_default")]
     pub download_url: String,
-    #[serde(rename = "ulURL", default)]
+    #[serde(rename = "ulURL", deserialize_with = "or_default")]
     pub upload_url: String,
-    #[serde(rename = "pingURL", default)]
+    #[serde(rename = "pingURL", deserialize_with = "or_default")]
     pub ping_url: String,
-    #[serde(rename = "getIpURL", default)]
+    #[serde(rename = "getIpURL", deserialize_with = "or_default")]
     pub get_ip_url: String,
-    #[serde(rename = "sponsorName", default)]
+    #[serde(rename = "sponsorName", deserialize_with = "or_default")]
     pub sponsor_name: String,
-    #[serde(rename = "sponsorURL", default)]
+    #[serde(rename = "sponsorURL", deserialize_with = "or_default")]
     pub sponsor_url: String,
+}
+
+/// Reads a null as an empty value, as the Go client does. A value of another
+/// type is still an error, in Go too.
+fn or_default<'de, D, T>(value: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::deserialize(value)?.unwrap_or_default())
 }
 
 /// Settings shared by the download and upload tests.

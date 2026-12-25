@@ -15,6 +15,7 @@ use crate::http::connector::resolve;
 use crate::http::{BindOptions, HttpClient, IpFamily, TlsSettings};
 use crate::output::Output;
 use crate::report;
+use crate::util::go_text;
 use crate::{output, write_debug, write_error, write_out, write_ui};
 
 /// The default remote server JSON URL.
@@ -417,9 +418,20 @@ async fn load_servers(
         }
     };
 
-    let servers: Vec<Server> = serde_json::from_slice(&raw)?;
+    let servers = parse_servers(&raw)?;
 
     preprocess_servers(servers, force_scheme, &cli.exclude, &cli.server, filter)
+}
+
+/// Parses a server list as the Go client does. A null leaves what it stands
+/// for empty, be it a field, a server or the list.
+///
+/// A list in UTF-8 is parsed where it is, so it is not held twice. The copy of
+/// any other takes at most three times its size.
+pub fn parse_servers(raw: &[u8]) -> serde_json::Result<Vec<Server>> {
+    let servers: Option<Vec<Option<Server>>> = serde_json::from_str(&go_text(raw))?;
+    let servers = servers.unwrap_or_default().into_iter();
+    Ok(servers.map(Option::unwrap_or_default).collect())
 }
 
 /// Fetches a server list and applies the scheme rules and filters to it.
@@ -435,9 +447,7 @@ async fn fetch_servers(
     if !status.is_success() {
         anyhow::bail!("server list request returned HTTP {status}");
     }
-    // Parsed from the bytes as they came off the wire, so a hostile list does
-    // not get to be held twice.
-    let servers: Vec<Server> = serde_json::from_slice(&body)?;
+    let servers = parse_servers(&body)?;
     preprocess_servers(servers, force_scheme, &cli.exclude, &cli.server, filter)
 }
 
@@ -600,6 +610,8 @@ fn go_io(e: &std::io::Error) -> String {
 mod tests {
     use super::*;
 
+    use serde_json::{json, Value};
+
     fn server(id: i64, url: &str) -> Server {
         Server {
             id,
@@ -689,5 +701,44 @@ mod tests {
             read_file("/nonexistent/librespeed-cli", u64::MAX).unwrap_err(),
             "open /nonexistent/librespeed-cli: no such file or directory"
         );
+    }
+
+    // The Go client leaves what a null stands for empty and goes on.
+    #[test]
+    fn a_null_in_the_server_list_reads_as_empty() {
+        let full = json!({
+            "id": 7, "name": "a", "server": "b", "dlURL": "c", "ulURL": "d", "pingURL": "e",
+            "getIpURL": "f", "sponsorName": "g", "sponsorURL": "h",
+        });
+        let read = |list: Value| {
+            let servers = parse_servers(list.to_string().as_bytes()).expect("should parse");
+            serde_json::to_value(servers).unwrap()
+        };
+        for key in full.as_object().unwrap().keys() {
+            let (mut given, mut want) = (full.clone(), full.clone());
+            given[key] = Value::Null;
+            want[key] = if key == "id" { json!(0) } else { json!("") };
+            assert_eq!(read(json!([given, full])), json!([want, full]), "{key}");
+        }
+        assert_eq!(read(json!([null, full])), json!([Server::default(), full]));
+        assert_eq!(read(json!(null)), json!([]));
+    }
+
+    #[test]
+    fn a_server_list_that_go_refuses_is_refused() {
+        for list in [
+            r#"[{"name":5}]"#,
+            r#"[{"name":{}}]"#,
+            r#"[{"id":"5"}]"#,
+            r#"[{"id":5.0}]"#,
+            r#"["x"]"#,
+            r#"{"id":1}"#,
+            "\u{feff}[]",
+            "[{},]",
+            "[] x",
+            "",
+        ] {
+            assert!(parse_servers(list.as_bytes()).is_err(), "{list}");
+        }
     }
 }
