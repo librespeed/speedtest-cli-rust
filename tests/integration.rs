@@ -1263,6 +1263,30 @@ fn a_server_list_with_a_null_and_a_wrong_byte_is_read() {
     }
 }
 
+// The error used to end after `client error (Connect)`.
+#[test]
+fn a_telemetry_error_names_its_cause() {
+    let backend = MockBackend::start();
+    let list = backend.server_list("telemetry-down");
+    let out = run(&[
+        "--local-json",
+        list.to_str().unwrap(),
+        "--server",
+        "1",
+        "--no-icmp",
+        "--no-download",
+        "--no-upload",
+        "--share",
+        "--telemetry-server",
+        &dead_url(),
+    ]);
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // What follows are the words of the operating system.
+    let cause = "\nError when sending telemetry data: client error (Connect): ";
+    assert!(stderr.contains(cause), "{stderr}");
+}
+
 // A step that fails mid-run is reported as the Go client reports it: the step
 // and its cause, then the cause alone as the reason the run ended.
 #[test]

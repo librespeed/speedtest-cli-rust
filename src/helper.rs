@@ -337,7 +337,10 @@ pub async fn do_speed_test(
                         }
                     }
                 }
-                Err(e) => write_error!("Error when sending telemetry data: {e}\n"),
+                Err(e) => write_error!(
+                    "Error when sending telemetry data: {}\n",
+                    output::error_text(&e)
+                ),
             }
         }
 
