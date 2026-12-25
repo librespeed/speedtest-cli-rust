@@ -47,9 +47,9 @@ pub fn user_agent() -> String {
 }
 
 /// The JSON returned by a backend server's `getIP.php` endpoint.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize)]
 pub struct GetIPResult {
-    #[serde(rename = "processedString", default)]
+    #[serde(rename = "processedString")]
     pub processed_string: String,
     // Kept verbatim rather than typed: a backend with ISP detection disabled
     // answers with an empty string here rather than an object, so a typed
@@ -57,8 +57,47 @@ pub struct GetIPResult {
     // Telemetry also sends this document back, and it should report what the
     // backend originally said, not this client's re-encoding of it. The typed
     // view is available through ip_info().
-    #[serde(rename = "rawIspInfo", default)]
+    #[serde(rename = "rawIspInfo")]
     pub raw_isp_info: serde_json::Value,
+}
+
+/// Reads the answer from an object only, as the Go client does. The derived
+/// code would take a list as well. A processedString that is not text changes
+/// nothing, and the fields the client does not know are skipped.
+impl<'de> Deserialize<'de> for GetIPResult {
+    fn deserialize<D: serde::Deserializer<'de>>(object: D) -> Result<Self, D::Error> {
+        use serde::de::{IgnoredAny, MapAccess, Visitor};
+
+        struct AnswerVisitor;
+
+        impl<'de> Visitor<'de> for AnswerVisitor {
+            type Value = GetIPResult;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut object: A) -> Result<GetIPResult, A::Error> {
+                let mut answer = GetIPResult::default();
+                while let Some(key) = object.next_key::<String>()? {
+                    match key.as_str() {
+                        "processedString" => {
+                            if let serde_json::Value::String(text) = object.next_value()? {
+                                answer.processed_string = text;
+                            }
+                        }
+                        "rawIspInfo" => answer.raw_isp_info = object.next_value()?,
+                        _ => {
+                            object.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(answer)
+            }
+        }
+
+        object.deserialize_map(AnswerVisitor)
+    }
 }
 
 impl GetIPResult {
@@ -66,25 +105,30 @@ impl GetIPResult {
     /// empty string, null, or an absent field -- reads as no ISP information,
     /// which is also what the Go client settles on.
     pub fn ip_info(&self) -> IPInfoResponse {
-        // as_name is an input alias for org, not a report field: it is read
+        // A field that is missing or not text is empty.
+        let field = |key| {
+            let text = self.raw_isp_info[key].as_str();
+            text.unwrap_or_default().to_string()
+        };
+        // Current backends use as_name, while older ones use org. It is read
         // here and never serialized back out.
-        #[derive(Deserialize, Default)]
-        struct Raw {
-            #[serde(flatten)]
-            info: IPInfoResponse,
-            #[serde(rename = "as_name", default)]
-            as_name: String,
+        let mut organization = field("org");
+        if organization.is_empty() {
+            organization = field("as_name");
         }
 
-        let raw: Raw = serde_json::from_value(self.raw_isp_info.clone()).unwrap_or_default();
-        let mut info = raw.info;
-
-        // Current backends use as_name, while older ones use org.
-        if info.organization.is_empty() {
-            info.organization = raw.as_name;
+        IPInfoResponse {
+            ip: field("ip"),
+            hostname: field("hostname"),
+            city: field("city"),
+            region: field("region"),
+            country: field("country"),
+            location: field("loc"),
+            organization,
+            postal: field("postal"),
+            timezone: field("timezone"),
+            readme: field("readme"),
         }
-
-        info
     }
 
     /// The client address this measurement was made from.
@@ -108,27 +152,20 @@ impl GetIPResult {
 }
 
 /// The JSON returned by IPInfo.io's API.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize)]
 pub struct IPInfoResponse {
-    #[serde(default)]
     pub ip: String,
-    #[serde(default)]
     pub hostname: String,
-    #[serde(default)]
     pub city: String,
-    #[serde(default)]
     pub region: String,
-    #[serde(default)]
     pub country: String,
-    #[serde(rename = "loc", default)]
+    #[serde(rename = "loc")]
     pub location: String,
-    #[serde(rename = "org", default)]
+    #[serde(rename = "org")]
     pub organization: String,
-    #[serde(default)]
     pub postal: String,
-    #[serde(default)]
     pub timezone: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub readme: String,
 }
 
@@ -192,6 +229,46 @@ mod tests {
         assert_eq!(parsed.ip_info().ip, "192.0.2.1");
         assert_eq!(parsed.ip_info().country, "CZ");
         assert_eq!(parsed.ip(), "192.0.2.1");
+    }
+
+    #[test]
+    fn get_ip_result_keeps_the_fields_beside_one_that_is_not_text() {
+        for other in ["null", "5", "[]"] {
+            let json = format!(
+                r#"{{"processedString":{other},"rawIspInfo":{{"ip":"192.0.2.1","org":{other},"as_name":"Example ISP"}}}}"#
+            );
+            let parsed: GetIPResult = serde_json::from_str(&json).expect("should parse");
+            assert_eq!(parsed.processed_string, "", "{json}");
+            assert_eq!(parsed.ip(), "192.0.2.1", "{json}");
+            assert_eq!(parsed.ip_info().organization, "Example ISP", "{json}");
+        }
+    }
+
+    // The last text of a repeated key counts, as in the Go client, and a field
+    // nobody reads cannot fail the answer.
+    #[test]
+    fn get_ip_result_is_read_past_what_does_not_matter() {
+        for json in [
+            r#"{"processedString":"x","processedString":"192.0.2.1"}"#,
+            r#"{"processedString":"192.0.2.1","processedString":null}"#,
+            r#"{"processedString":"192.0.2.1","note":"\ud800","count":1e999}"#,
+        ] {
+            let parsed: GetIPResult = serde_json::from_str(json).expect(json);
+            assert_eq!(parsed.processed_string, "192.0.2.1", "{json}");
+        }
+    }
+
+    #[test]
+    fn get_ip_result_is_not_read_from_a_list() {
+        for json in [
+            r#"[null,{"ip":"192.0.2.1"}]"#,
+            r#"["192.0.2.1 - Example ISP",{"ip":"192.0.2.1"}]"#,
+            r#"[{"processedString":"192.0.2.1","rawIspInfo":""}]"#,
+            "[]",
+        ] {
+            let parsed: Result<GetIPResult, _> = serde_json::from_str(json);
+            assert!(parsed.is_err(), "taken: {json}");
+        }
     }
 
     // The address lives only in processedString whenever rawIspInfo carries

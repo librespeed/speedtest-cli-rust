@@ -286,17 +286,17 @@ impl Server {
             return Ok(info);
         }
 
-        match serde_json::from_slice::<GetIPResult>(&body) {
+        let text = String::from_utf8_lossy(&body);
+        match serde_json::from_str::<GetIPResult>(&text) {
             Ok(v) => info = v,
             Err(e) => {
                 write_debug!(out, "Failed when parsing get IP result: {e}\n");
                 write_debug!(out, "Received payload: {}\n", GoQuote(&body));
 
-                // Reached when the body is not JSON at all, or is JSON that
-                // does not fit the schema -- a non-string processedString,
-                // say. Either way the raw body shown as the processed string
-                // beats losing everything.
-                info.processed_string = String::from_utf8_lossy(&body).into_owned();
+                // Reached when the body is not JSON at all, or is no JSON
+                // object. Either way the raw body shown as the processed
+                // string beats losing everything.
+                info.processed_string = text.into_owned();
             }
         }
 
