@@ -163,9 +163,6 @@ deliberately different.
   move the telemetry POST to another scheme, host or port is refused, because
   the POST carries the measurement, the client's address and its ISP. Go sends
   it on. A redirected request also carries no Referer.
-- **A telemetry reply other than 2xx fails the upload.** The error names the
-  HTTP status and no share link is printed. Go takes a share ID from any body
-  with exactly one space in it, so a 500 reply can still yield a link.
 - **User information in a URL is not sent.** `user:pass@` is dropped from
   every request. Go sends it as a Basic Authorization header.
 - **TLS verification is stricter.** rustls rejects a self-signed certificate

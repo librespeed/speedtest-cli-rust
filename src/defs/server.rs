@@ -15,13 +15,13 @@ use url::Url;
 
 use crate::defs::bytes_counter::{random_data, BytesCounter};
 use crate::defs::telemetry::TelemetryLog;
-use crate::defs::GetIPResult;
+use crate::defs::{leading_address, GetIPResult};
 use crate::http::{HttpClient, IpFamily, RequestBody};
 use crate::output::Output;
 use crate::ping::{compute_jitter, icmp_rtts, resolve_host};
 use crate::quote::GoQuote;
 use crate::spinner::Spinner;
-use crate::util::{avg, go_duration, stddev, url_join_path};
+use crate::util::{avg, go_duration, go_text, stddev, url_join_path};
 use crate::{output, write_debug, write_ui};
 
 /// The stagger between starting concurrent transfer streams.
@@ -278,26 +278,37 @@ impl Server {
             .append_pair("distance", distance_unit)
             .append_pair("isp", "true");
 
-        let (_, body) = client.get_bytes(&url).await?;
+        let (status, body) = client.get_bytes(&url).await?;
         tlog.logf(format!("Get IP info took {}", go_duration(t.elapsed())));
 
         let mut info = GetIPResult::default();
-        if body.is_empty() {
+        // An error page says nothing about the client's address. The test does
+        // not need one, so it goes on without.
+        if !status.is_success() {
+            no_ip_info(out, &refused("IP info", status));
             return Ok(info);
         }
 
-        let text = String::from_utf8_lossy(&body);
-        match serde_json::from_str::<GetIPResult>(&text) {
-            Ok(v) => info = v,
-            Err(e) => {
-                write_debug!(out, "Failed when parsing get IP result: {e}\n");
-                write_debug!(out, "Received payload: {}\n", GoQuote(&body));
+        // PHP sends the byte order mark of its files ahead of the answer.
+        let body = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&body);
+        let text = go_text(body);
+        if !text.is_empty() {
+            match serde_json::from_str::<GetIPResult>(&text) {
+                Ok(v) => info = v,
+                Err(e) => {
+                    write_debug!(out, "Failed when parsing get IP result: {e}\n");
+                    write_debug!(out, "Received payload: {}\n", GoQuote(body));
 
-                // Reached when the body is not JSON at all, or is no JSON
-                // object. Either way the raw body shown as the processed
-                // string beats losing everything.
-                info.processed_string = text.into_owned();
+                    // Some backends send the address as plain text. Any other
+                    // text is an error page, even when it comes with HTTP 200.
+                    if leading_address(&text).is_some() {
+                        info.processed_string = text.into_owned();
+                    }
+                }
             }
+        }
+        if info.processed_string.is_empty() && info.ip().is_empty() {
+            no_ip_info(out, "the IP info request did not return an address");
         }
 
         Ok(info)
@@ -789,13 +800,31 @@ const PROBE_BODY_PEEK: usize = 512;
 /// The reason phrase Go's `http.StatusText` gives a status, as the Go client
 /// prints it rather than the one the server sent. The http crate words four
 /// codes differently, and for a code neither knows there is none.
-fn go_status_text(status: StatusCode) -> Option<&'static str> {
+pub(crate) fn go_status_text(status: StatusCode) -> Option<&'static str> {
     match status.as_u16() {
         203 => Some("Non-Authoritative Information"),
         413 => Some("Request Entity Too Large"),
         414 => Some("Request URI Too Long"),
         416 => Some("Requested Range Not Satisfiable"),
         _ => status.canonical_reason(),
+    }
+}
+
+/// Names the status a request was refused with, in the Go client's words.
+fn refused(phase: &str, status: StatusCode) -> String {
+    let code = status.as_u16();
+    match go_status_text(status) {
+        Some(text) => format!("the {phase} request returned HTTP {code} {text}"),
+        None => format!("the {phase} request returned HTTP {code}"),
+    }
+}
+
+/// Says why the client's address stays unknown.
+fn no_ip_info(out: Output, reason: &str) {
+    if out.quiet {
+        write_debug!(out, "No IP info: {reason}\n");
+    } else {
+        write_ui!(out, "No IP info: {reason}\n");
     }
 }
 
@@ -844,11 +873,7 @@ impl ServerStatus {
         // and the status names that fault better than the body, or than a
         // body that broke off.
         let down_reason = if status != StatusCode::OK {
-            let code = status.as_u16();
-            Some(match go_status_text(status) {
-                Some(text) => format!("the ping request returned HTTP {code} {text}"),
-                None => format!("the ping request returned HTTP {code}"),
-            })
+            Some(refused("ping", status))
         } else if let Some(e) = body_error {
             Some(format!("reading the ping response: {e:#}"))
         } else if !body.is_empty() {
@@ -1361,11 +1386,7 @@ async fn refusal(
     if short {
         let _ = within(deadline, resp.into_body().collect()).await;
     }
-    let code = status.as_u16();
-    Err(match go_status_text(status) {
-        Some(text) => anyhow::anyhow!("the {phase} request returned HTTP {code} {text}"),
-        None => anyhow::anyhow!("the {phase} request returned HTTP {code}"),
-    })
+    Err(anyhow::anyhow!(refused(phase, status)))
 }
 
 use upload_body::{SentBytes, UploadBody};

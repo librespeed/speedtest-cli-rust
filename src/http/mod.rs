@@ -213,6 +213,22 @@ async fn collect_limited(body: Incoming, limit: usize) -> anyhow::Result<Bytes> 
     Ok(out.freeze())
 }
 
+/// Reads the whole body of a success, up to `limit` bytes. Another status comes
+/// with an error page, which is left unread, so one that breaks off does not
+/// take the status with it.
+async fn success_body(
+    resp: Response<Incoming>,
+    limit: usize,
+) -> anyhow::Result<(StatusCode, Bytes)> {
+    let status = resp.status();
+    let body = if status.is_success() {
+        collect_limited(resp.into_body(), limit).await?
+    } else {
+        Bytes::new()
+    };
+    Ok((status, body))
+}
+
 /// Reads a response body without keeping it, returning how many bytes it held.
 ///
 /// Bodies the program does not read still have to be consumed for the
@@ -564,15 +580,13 @@ impl HttpClient {
         }
     }
 
-    /// Performs a GET request and reads the whole response body.
+    /// Performs a GET request and reads the whole body of a success.
     pub async fn get_bytes(&self, url: &Url) -> anyhow::Result<(StatusCode, Bytes)> {
         let fut = async {
             let resp = self
                 .request(Method::GET, url, &[], RequestBody::Empty)
                 .await?;
-            let status = resp.status();
-            let body = collect_limited(resp.into_body(), MAX_BUFFERED_RESPONSE).await?;
-            Ok::<_, anyhow::Error>((status, body))
+            success_body(resp, MAX_BUFFERED_RESPONSE).await
         };
 
         self.with_timeout(fut).await
@@ -635,7 +649,7 @@ impl HttpClient {
         })
     }
 
-    /// Posts a body and reads the whole response, used for telemetry.
+    /// Posts a body and reads the whole answer to a success, used for telemetry.
     pub async fn post_bytes(
         &self,
         url: &Url,
@@ -647,9 +661,7 @@ impl HttpClient {
             let resp = self
                 .request(Method::POST, url, &headers, RequestBody::Bytes(body))
                 .await?;
-            let status = resp.status();
-            let out = collect_limited(resp.into_body(), MAX_TELEMETRY_RESPONSE).await?;
-            Ok::<_, anyhow::Error>((status, out))
+            success_body(resp, MAX_TELEMETRY_RESPONSE).await
         };
 
         self.with_timeout(fut).await

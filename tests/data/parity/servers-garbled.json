@@ -119,5 +119,82 @@
     "getIpURL": "getIP.php",
     "sponsorName": "",
     "sponsorURL": ""
+  },
+  {
+    "id": 12,
+    "name": "getIP 503",
+    "server": "http://127.0.0.1:@GARBLED@/",
+    "dlURL": "garbage.php",
+    "ulURL": "empty.php",
+    "pingURL": "empty.php",
+    "getIpURL": "getip-503.php",
+    "sponsorName": "",
+    "sponsorURL": ""
+  },
+  {
+    "id": 13,
+    "name": "getIP error",
+    "server": "http://127.0.0.1:@GARBLED@/",
+    "dlURL": "garbage.php",
+    "ulURL": "empty.php",
+    "pingURL": "empty.php",
+    "getIpURL": "getip-error.php",
+    "sponsorName": "",
+    "sponsorURL": ""
+  },
+  {
+    "id": 14,
+    "name": "getIP text",
+    "server": "http://127.0.0.1:@GARBLED@/",
+    "dlURL": "garbage.php",
+    "ulURL": "empty.php",
+    "pingURL": "empty.php",
+    "getIpURL": "getip-text.php",
+    "sponsorName": "",
+    "sponsorURL": ""
+  },
+  {
+    "id": 15,
+    "name": "getIP marked",
+    "server": "http://127.0.0.1:@GARBLED@/",
+    "dlURL": "garbage.php",
+    "ulURL": "empty.php",
+    "pingURL": "empty.php",
+    "getIpURL": "getip-marked.php",
+    "sponsorName": "",
+    "sponsorURL": ""
+  },
+  {
+    "id": 16,
+    "name": "getIP null",
+    "server": "http://127.0.0.1:@GARBLED@/",
+    "dlURL": "garbage.php",
+    "ulURL": "empty.php",
+    "pingURL": "empty.php",
+    "getIpURL": "getip-null.php",
+    "sponsorName": "",
+    "sponsorURL": ""
+  },
+  {
+    "id": 17,
+    "name": "getIP Latin-1",
+    "server": "http://127.0.0.1:@GARBLED@/",
+    "dlURL": "garbage.php",
+    "ulURL": "empty.php",
+    "pingURL": "empty.php",
+    "getIpURL": "getip-latin1.php",
+    "sponsorName": "",
+    "sponsorURL": ""
+  },
+  {
+    "id": 18,
+    "name": "getIP list",
+    "server": "http://127.0.0.1:@GARBLED@/",
+    "dlURL": "garbage.php",
+    "ulURL": "empty.php",
+    "pingURL": "empty.php",
+    "getIpURL": "getip-list.php",
+    "sponsorName": "",
+    "sponsorURL": ""
   }
 ]

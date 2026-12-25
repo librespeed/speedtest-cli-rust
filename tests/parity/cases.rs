@@ -11,7 +11,7 @@ use crate::compare::View;
 
 /// The commit of librespeed/speedtest-cli the expectations were recorded
 /// against. CI builds exactly this one; keep `.github/workflows/ci.yml` in step.
-pub const GO_COMMIT: &str = "346f3f6e15ee7f5804b6c3e99c92a54138d069e7";
+pub const GO_COMMIT: &str = "04206c048740d7163226a8a0c58ed9ac0374e877";
 
 /// Why a difference is there: the words of README.md that explain it, so a
 /// difference nobody documented cannot be declared.
@@ -20,7 +20,6 @@ pub enum Why {
     Sanitized,
     CsvFormulas,
     CsvQuoting,
-    TelemetryStatus,
     SchemelessPort,
     WrongAddress,
     SchemeCase,
@@ -48,7 +47,6 @@ impl Why {
             Why::Sanitized => "**Everything a server says is sanitized.**",
             Why::CsvFormulas => "**CSV formulas are defused.**",
             Why::CsvQuoting => "**CSV quoting follows the csv crate.**",
-            Why::TelemetryStatus => "**A telemetry reply other than 2xx fails the upload.**",
             Why::SchemelessPort => "**Scheme-less server URLs with a port work.**",
             Why::WrongAddress => "**A wrong address in a server list costs only that server.**",
             Why::SchemeCase => "**A server URL's scheme keeps its case.**",
@@ -1002,7 +1000,29 @@ fn garbled() -> Vec<Case> {
             ],
         )
     };
+    // The answers of the IP lookup, as the terminal shows them and as a report
+    // and the debug lines do.
+    let lookup = |name, server: &'static str, args: &[&'static str]| {
+        let mut all = vec!["--duration", "0", "--server", server];
+        all.extend(["--no-download", "--no-upload"]);
+        all.extend_from_slice(args);
+        listed(name, GARBLED, &all)
+    };
     vec![
+        lookup("getip_503", "12", &[]),
+        lookup("getip_503_json", "12", &["--json"]),
+        lookup("getip_error", "13", &[]),
+        lookup("getip_error_json", "13", &["--json", "--debug"]),
+        lookup("getip_text", "14", &[]),
+        lookup("getip_text_csv", "14", &["--csv"]),
+        lookup("getip_null", "16", &[]),
+        lookup("getip_null_json", "16", &["--json"]),
+        lookup("getip_list", "18", &[]),
+        lookup("getip_list_json", "18", &["--json"]),
+        lookup("getip_latin1_json", "17", &["--json", "--debug"]),
+        lookup("getip_marked", "15", &[]),
+        lookup("getip_marked_json", "15", &["--json", "--debug"]),
+        lookup("garbled_getip", "1", &[]),
         listed(
             "garbled_getip_debug",
             GARBLED,
@@ -1012,14 +1032,12 @@ fn garbled() -> Vec<Case> {
             ],
         )
         .stderr(
-            &[Why::ErrorCauses, Why::Sanitized],
+            &[Why::ErrorCauses],
             &[
                 "Failed when parsing get IP result: invalid character '<' looking for beginning of value",
-                "IP info: <html>\"quoted\" back\\slash ESC[31mred[0m BEL BS FF VT NUL DEL C1 rawC1� FF� C3�( trunc�� surrogate��� RLO\u{202e} SHY\u{ad} TAG\u{e0041} NBSP\u{a0} LS\u{2028} U378\u{378} PUA\u{e000} emoji😀 U1FAE9🫩 FFFD�</html>",
             ],
             &[
                 "Failed when parsing get IP result: expected value at line 1 column 1",
-                "IP info: <html>\"quoted\" back\\slash ESC[31mred[0m BEL BS FF VT NUL DEL C1 rawC1� FF� C3�( trunc� surrogate��� RLO SHY TAG NBSP\u{a0} LS U378\u{378} PUA\u{e000} emoji😀 U1FAE9🫩 FFFD�</html>",
             ],
         ),
         listed(
@@ -1070,31 +1088,12 @@ fn garbled() -> Vec<Case> {
         ),
         // Both read 512 bytes of a probe and quote them.
         listed("long_probe", GARBLED, &["--server", "11", "--json", "--debug"]),
-        telemetry("telemetry_500_id", "/telemetry-500-id.php")
-        .stdout(
-            &[Why::TelemetryStatus],
-            &[
-                "Share your result: http://127.0.0.1:<GARBLED>/results/?id=garbled500",
-            ],
-            &[],
-        )
-        .stderr(
-            &[Why::TelemetryStatus],
-            &[],
-            &[
-                "Error when sending telemetry data: telemetry server returned HTTP 500 Internal Server Error",
-            ],
-        ),
-        telemetry("telemetry_500_page", "/telemetry-500-page.php")
-        .stderr(
-            &[Why::TelemetryStatus],
-            &[
-                "Error when sending telemetry data: server returned invalid response: <html><body>Internal Server Error</body></html>",
-            ],
-            &[
-                "Error when sending telemetry data: telemetry server returned HTTP 500 Internal Server Error",
-            ],
-        ),
+        // A result has a share link only when the answer names its ID.
+        telemetry("telemetry_500_id", "/telemetry-500-id.php"),
+        telemetry("telemetry_500_page", "/telemetry-500-page.php"),
+        telemetry("telemetry_marked", "/telemetry-marked.php"),
+        telemetry("telemetry_no_id", "/telemetry-no-id.php"),
+        telemetry("telemetry_error", "/telemetry-error.php"),
     ]
 }
 

@@ -7,6 +7,8 @@ pub mod telemetry;
 pub use server::Server;
 pub use telemetry::{TelemetryExtra, TelemetryLog, TelemetryServer};
 
+use std::net::{IpAddr, SocketAddrV4};
+
 use serde::{Deserialize, Serialize};
 
 /// The program name, as reported by `--version`.
@@ -134,21 +136,34 @@ impl GetIPResult {
     /// The client address this measurement was made from.
     ///
     /// Taken from rawIspInfo when present, but a backend with ISP detection
-    /// disabled puts the address only in processedString -- bare, or as the
-    /// leading token of `<address> - <ISP>` -- so the first token stands in
-    /// when it parses as an address. The report carries this field, and it is
-    /// what lets a consumer tell an IPv4 measurement from an IPv6 one.
+    /// disabled puts the address only in processedString -- bare, or at the
+    /// start of `<address> - <ISP>` -- so the one it begins with stands in.
+    /// The report carries this field, and it is what lets a consumer tell an
+    /// IPv4 measurement from an IPv6 one.
     pub fn ip(&self) -> String {
         let from_raw = self.ip_info().ip;
         if !from_raw.is_empty() {
             return from_raw;
         }
 
-        match self.processed_string.split_whitespace().next() {
-            Some(tok) if tok.parse::<std::net::IpAddr>().is_ok() => tok.to_string(),
-            _ => String::new(),
-        }
+        leading_address(&self.processed_string)
+            .unwrap_or_default()
+            .to_string()
     }
+}
+
+/// The IP address a text begins with. It can be in brackets, and a zone, a
+/// port or the addresses of proxies can follow it.
+fn leading_address(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let text = text.strip_prefix('[').unwrap_or(text);
+    let end = text.find(|c: char| c.is_whitespace() || matches!(c, ',' | '%' | ']'));
+    let mut address = &text[..end.unwrap_or(text.len())];
+    // An IPv6 address with a port is in brackets, so it has ended above.
+    if address.parse::<SocketAddrV4>().is_ok() {
+        address = address.split(':').next()?;
+    }
+    address.parse::<IpAddr>().is_ok().then_some(address)
 }
 
 /// The JSON returned by IPInfo.io's API.
@@ -287,6 +302,15 @@ mod tests {
                     "2a00:1028:8388:a84e:8cda:7223:57f8:67a6",
                 ),
                 ("192.0.2.1 - Example ISP, CZ", "192.0.2.1"),
+                ("192.0.2.1, 198.51.100.7 - Example ISP", "192.0.2.1"),
+                ("192.0.2.1:49321 - Example ISP", "192.0.2.1"),
+                ("[2001:db8::1] - Example ISP", "2001:db8::1"),
+                ("fe80::1%eth0 - link-local IPv6 access", "fe80::1"),
+                ("[fe80::1%eth0]:49321 - link-local IPv6 access", "fe80::1"),
+                (", 198.51.100.7 - Example ISP", ""),
+                ("DB::connect() failed", ""),
+                ("502: Bad Gateway", ""),
+                ("192.0.2.1: connection refused", ""),
                 ("no address here", ""),
                 ("", ""),
             ] {
