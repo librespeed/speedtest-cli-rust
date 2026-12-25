@@ -60,8 +60,73 @@ pub enum Variant {
     ///   a chunked body that hangs up after its first chunk.
     /// - `GET /long-ping.php`: 200 with 4096 bytes, more than either client
     ///   reads of a probe.
+    /// - The [`ANSWERS`] of an IP lookup and a telemetry server.
     Garbled,
 }
+
+/// What an IP lookup and a telemetry server can answer besides the usual: the
+/// method, the path, the status and the body.
+const ANSWERS: [(&str, &str, &str, &[u8]); 10] = [
+    (
+        "GET",
+        "/getip-503.php",
+        "503 Service Unavailable",
+        br#"{"processedString":"192.0.2.1 - Error page","rawIspInfo":""}"#,
+    ),
+    (
+        "GET",
+        "/getip-error.php",
+        "200 OK",
+        br#"{"error":"Service unavailable"}"#,
+    ),
+    (
+        "GET",
+        "/getip-text.php",
+        "200 OK",
+        b"192.0.2.1, 198.51.100.7 - Example ISP",
+    ),
+    (
+        "GET",
+        "/getip-null.php",
+        "200 OK",
+        br#"{"processedString":null,"rawIspInfo":{"ip":"192.0.2.1","org":null,"city":"Brno"}}"#,
+    ),
+    (
+        "GET",
+        "/getip-list.php",
+        "200 OK",
+        br#"[null,{"ip":"192.0.2.1"}]"#,
+    ),
+    // The name of the ISP is in Latin-1, and the character after it is cut off.
+    (
+        "GET",
+        "/getip-latin1.php",
+        "200 OK",
+        b"{\"processedString\":\"192.0.2.1 - Telef\xf3nica \xe2\x82\",\"rawIspInfo\":\"\"}",
+    ),
+    // PHP sends the byte order mark of its files ahead of the answer.
+    (
+        "GET",
+        "/getip-marked.php",
+        "200 OK",
+        b"\xef\xbb\xbf{\"processedString\":\"192.0.2.1 - Example ISP\",\"rawIspInfo\":\"\"}",
+    ),
+    (
+        "POST",
+        "/telemetry-marked.php",
+        "200 OK",
+        b"\xef\xbb\xbfid marked42\n",
+    ),
+    // The result could not be stored, so it has no ID.
+    ("POST", "/telemetry-no-id.php", "200 OK", b"id "),
+    // Two words like a stored result, in Latin-1 and cut off in a character.
+    (
+        "POST",
+        "/telemetry-error.php",
+        "200 OK",
+        b"error indispon\xedvel\xe2\x82",
+    ),
+];
 
 /// A running backend. Its threads live until the test process exits.
 pub struct Backend {
@@ -233,7 +298,13 @@ fn respond(writer: &mut TcpStream, variant: Variant, request: &Request) -> io::R
             "text/plain",
             &b"0123456789abcdef".repeat(256),
         ),
-        _ => send(writer, "404 Not Found", "text/plain", b""),
+        path => match ANSWERS
+            .iter()
+            .find(|(method, at, ..)| garbled && *method == request.method && *at == path)
+        {
+            Some((_, _, status, body)) => send(writer, status, "text/html", body),
+            None => send(writer, "404 Not Found", "text/plain", b""),
+        },
     }
 }
 

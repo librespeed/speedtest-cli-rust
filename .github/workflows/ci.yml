@@ -124,7 +124,7 @@ jobs:
     env:
       # The commit the expectations were recorded against. The test is given
       # it too and refuses to run against another one.
-      LIBRESPEED_GO_COMMIT: 346f3f6e15ee7f5804b6c3e99c92a54138d069e7
+      LIBRESPEED_GO_COMMIT: 04206c048740d7163226a8a0c58ed9ac0374e877
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

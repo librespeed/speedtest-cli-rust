@@ -1960,6 +1960,125 @@ fn a_redirected_upload_stays_with_its_server() {
     );
 }
 
+/// A whole response to one request.
+fn response(status: &str, body: &str) -> String {
+    let length = body.len();
+    format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}")
+}
+
+/// Runs the client, without a transfer, against a server that answers the IP
+/// lookup with `answer`.
+fn run_with_ip_answer(answer: &str, args: &[&str]) -> Output {
+    let answer = answer.to_string();
+    let server = tiny_server(move |_, path, _| {
+        if path.starts_with("/getIP.php") {
+            answer.clone()
+        } else {
+            response("200 OK", "")
+        }
+    });
+    let list = write_server_list(
+        &format!("ip-answer-{}", server.port()),
+        &[(1, "Up", format!("http://{server}/"), "empty.php")],
+    );
+    let mut all = vec!["--local-json", list.to_str().unwrap(), "--server", "1"];
+    all.extend(["--no-icmp", "--no-download", "--no-upload"]);
+    all.extend_from_slice(args);
+    let out = run(&all);
+    let _ = std::fs::remove_file(&list);
+    out
+}
+
+/// The address and the organisation of the client in a report of one server.
+fn client_of(out: &Output) -> (String, String) {
+    let reports: serde_json::Value = serde_json::from_str(&stdout_of(out)).expect("valid JSON");
+    let field = |key| reports[0]["client"][key].as_str().unwrap_or("").to_string();
+    (field("ip"), field("org"))
+}
+
+// An error page of the IP lookup is not taken for the client's address,
+// whatever its status, and the run goes on without one.
+#[test]
+fn an_error_page_is_not_the_address_of_the_client() {
+    const ERROR_PAGE: &str =
+        r#"{"processedString":"192.0.2.1","rawIspInfo":{"ip":"192.0.2.1","org":"Error page"}}"#;
+    const REFUSED: &str = "the IP info request returned HTTP 503 Service Unavailable";
+    const NO_ADDRESS: &str = "the IP info request did not return an address";
+    // The page breaks off, and the status still says what happened.
+    let cut = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 64\r\n\r\n<html>";
+
+    for (answer, reason) in [
+        (response("503 Service Unavailable", ERROR_PAGE), REFUSED),
+        (cut.to_string(), REFUSED),
+        (response("200 OK", "<html>503</html>"), NO_ADDRESS),
+        (
+            response("200 OK", "<b>Warning</b>: Undefined index\n192.0.2.1"),
+            NO_ADDRESS,
+        ),
+        (response("200 OK", r#"{"error":"down"}"#), NO_ADDRESS),
+        (
+            response("200 OK", r#"[null,{"ip":"192.0.2.1"}]"#),
+            NO_ADDRESS,
+        ),
+        (response("200 OK", ""), NO_ADDRESS),
+    ] {
+        let line = format!("No IP info: {reason}\n");
+        for mode in [&[][..], &["--json", "--debug"]] {
+            let out = run_with_ip_answer(&answer, mode);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(0), "{answer:?}: {stderr}");
+            assert_eq!(stderr.matches(&line).count(), 1, "{answer:?}: {stderr}");
+            assert!(!stderr.contains("testing from"), "{answer:?}: {stderr}");
+            if !mode.is_empty() {
+                assert_eq!(client_of(&out), (String::new(), String::new()));
+            }
+        }
+    }
+}
+
+// What a backend says about the client is shown as it is, also when it sends
+// the address as plain text or hides a part of it.
+#[test]
+fn the_client_is_shown_as_the_backend_names_it() {
+    for (answer, said, ip, org) in [
+        (
+            "\n2001:db8::1 - Example ISP, CZ (20 km)\n",
+            "2001:db8::1 - Example ISP, CZ (20 km)",
+            "2001:db8::1",
+            "",
+        ),
+        (
+            "192.0.2.1, 198.51.100.7 - Example ISP",
+            "192.0.2.1, 198.51.100.7 - Example ISP",
+            "192.0.2.1",
+            "",
+        ),
+        (
+            "\u{feff}{\"processedString\":\"192.0.2.1 - Example ISP\",\"rawIspInfo\":\"\"}",
+            "192.0.2.1 - Example ISP",
+            "192.0.2.1",
+            "",
+        ),
+        (
+            r#"{"processedString":"192.0.2.x - Example ISP","rawIspInfo":{"org":"Example ISP"}}"#,
+            "192.0.2.x - Example ISP",
+            "",
+            "Example ISP",
+        ),
+    ] {
+        let answer = response("200 OK", answer);
+        let out = run_with_ip_answer(&answer, &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{answer:?}: {stderr}");
+        let line = format!("You're testing from: {said}\n");
+        assert!(stderr.contains(&line), "{answer:?}: {stderr}");
+        assert!(!stderr.contains("No IP info"), "{answer:?}: {stderr}");
+
+        let out = run_with_ip_answer(&answer, &["--json"]);
+        assert_eq!(client_of(&out), (ip.into(), org.into()), "{answer:?}");
+    }
+}
+
 // A backend answering its probe wrongly is down, and the error says what it
 // answered: a wrong status (even with an error page), otherwise the body.
 #[test]

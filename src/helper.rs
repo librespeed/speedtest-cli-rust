@@ -8,13 +8,13 @@ use rand::RngExt;
 use url::Url;
 
 use crate::cli::Cli;
-use crate::defs::server::TransferOptions;
+use crate::defs::server::{go_status_text, TransferOptions};
 use crate::defs::{GetIPResult, Server, TelemetryExtra, TelemetryLog, TelemetryServer};
 use crate::http::{HttpClient, IpFamily};
 use crate::output::Output;
 use crate::report::{self, CSVReport, Client, JSONReport, ReportServer};
 use crate::spinner::Spinner;
-use crate::util::{go_duration, round2};
+use crate::util::{go_duration, go_text, round2};
 use crate::{output, write_debug, write_error, write_out, write_ui};
 
 /// Renders an elapsed time the way the Go client logs one: `time.Duration`
@@ -145,16 +145,11 @@ pub async fn do_speed_test(
             Ok(i) => i,
             Err(e) => return Err(report_failure("Failed to get IP info", e)),
         };
-        write_ui!(
-            out,
-            "You're testing from: {}\n",
-            output::sanitize(&isp_info.processed_string)
-        );
-        write_debug!(
-            out,
-            "IP info: {}\n",
-            output::sanitize(&isp_info.processed_string)
-        );
+        if !isp_info.processed_string.is_empty() {
+            let from = output::sanitize(&isp_info.processed_string);
+            write_ui!(out, "You're testing from: {from}\n");
+            write_debug!(out, "IP info: {from}\n");
+        }
 
         // Latency and jitter.
         let spinner = if out.quiet {
@@ -524,22 +519,34 @@ async fn send_telemetry(
         .post_bytes(&telemetry_url, &content_type, body)
         .await?;
     if !status.is_success() {
-        anyhow::bail!("telemetry server returned HTTP {status}");
+        let text = go_status_text(status).unwrap_or_default();
+        anyhow::bail!("telemetry server returned HTTP {} {text}", status.as_u16());
     }
 
-    let response = String::from_utf8_lossy(&response);
-    let parts: Vec<&str> = response.split(' ').collect();
-    if parts.len() != 2 {
-        // The body is whatever the telemetry server chose to send, and this
-        // error is printed unconditionally, so it is sanitized and capped
-        // rather than echoed whole.
-        let shown: String = output::sanitize(&response).chars().take(200).collect();
-        anyhow::bail!("server returned invalid response: {shown}");
-    }
-
+    let response = go_text(&response);
     let mut result_url: Url = telemetry.get_share()?;
-    result_url.query_pairs_mut().append_pair("id", parts[1]);
+    result_url
+        .query_pairs_mut()
+        .append_pair("id", result_id(&response)?);
     Ok(result_url.to_string())
+}
+
+/// Takes the ID out of the `id 123` a telemetry server answers with once it has
+/// stored a result. When it could not, the ID is missing or the answer is an
+/// error text. PHP sends the byte order mark of its files ahead.
+fn result_id(answer: &str) -> anyhow::Result<&str> {
+    let mut fields = answer
+        .strip_prefix('\u{feff}')
+        .unwrap_or(answer)
+        .split_whitespace();
+    if let (Some("id"), Some(id), None) = (fields.next(), fields.next(), fields.next()) {
+        return Ok(id);
+    }
+    // The body is whatever the telemetry server chose to send, and this error
+    // is printed unconditionally, so it is sanitized and capped rather than
+    // echoed whole.
+    let shown: String = output::sanitize(answer).chars().take(200).collect();
+    anyhow::bail!("server returned invalid response: {shown}")
 }
 
 /// Builds a `multipart/form-data` body, returning the content type and bytes.
@@ -604,6 +611,24 @@ mod tests {
             (10000.0, true, "1.16 GB/s"),
         ] {
             assert_eq!(humanize_mbps(mbps, mebi), want, "{mbps} Mbps, mebi {mebi}");
+        }
+    }
+
+    #[test]
+    fn a_result_id_needs_a_stored_result() {
+        for answer in ["id 42", "id 42\n", "\u{feff}id 42"] {
+            assert_eq!(result_id(answer).unwrap(), "42", "{answer:?}");
+        }
+        for (answer, shown) in [
+            ("id ", "id "),
+            ("error unavailable", "error unavailable"),
+            ("id not found", "id not found"),
+            ("id 42\n<br/>Warning", "id 42<br/>Warning"),
+        ] {
+            assert_eq!(
+                result_id(answer).unwrap_err().to_string(),
+                format!("server returned invalid response: {shown}")
+            );
         }
     }
 
