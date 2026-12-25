@@ -41,39 +41,90 @@ const SENDING_PROOF: Duration = Duration::from_millis(250);
 /// their size.
 const UPLOAD_CHUNK: usize = 16 * 1024;
 
-/// A speed test server, as described by the server list JSON. A field that is
-/// missing or null is empty.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-#[serde(default)]
+/// A speed test server, as described by the server list JSON.
+#[derive(Debug, Default, Clone, Serialize)]
 pub struct Server {
-    #[serde(deserialize_with = "or_default")]
     pub id: i64,
-    #[serde(deserialize_with = "or_default")]
     pub name: String,
-    #[serde(deserialize_with = "or_default")]
     pub server: String,
-    #[serde(rename = "dlURL", deserialize_with = "or_default")]
+    #[serde(rename = "dlURL")]
     pub download_url: String,
-    #[serde(rename = "ulURL", deserialize_with = "or_default")]
+    #[serde(rename = "ulURL")]
     pub upload_url: String,
-    #[serde(rename = "pingURL", deserialize_with = "or_default")]
+    #[serde(rename = "pingURL")]
     pub ping_url: String,
-    #[serde(rename = "getIpURL", deserialize_with = "or_default")]
+    #[serde(rename = "getIpURL")]
     pub get_ip_url: String,
-    #[serde(rename = "sponsorName", deserialize_with = "or_default")]
+    #[serde(rename = "sponsorName")]
     pub sponsor_name: String,
-    #[serde(rename = "sponsorURL", deserialize_with = "or_default")]
+    #[serde(rename = "sponsorURL")]
     pub sponsor_url: String,
 }
 
-/// Reads a null as an empty value, as the Go client does. A value of another
-/// type is still an error, in Go too.
-fn or_default<'de, D, T>(value: D) -> Result<T, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de> + Default,
-{
-    Ok(Option::deserialize(value)?.unwrap_or_default())
+/// Reads a server as the Go client does: the letter case of a key does not
+/// matter, the last value of a repeated key counts, a null changes nothing, and
+/// a field that is missing is empty. The derived code cannot do the first two.
+impl<'de> Deserialize<'de> for Server {
+    fn deserialize<D: serde::Deserializer<'de>>(object: D) -> Result<Self, D::Error> {
+        use serde::de::{IgnoredAny, MapAccess, Visitor};
+
+        struct ServerVisitor;
+
+        impl<'de> Visitor<'de> for ServerVisitor {
+            type Value = Server;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a server")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut object: A) -> Result<Server, A::Error> {
+                let mut server = Server::default();
+                while let Some(key) = object.next_key::<String>()? {
+                    match folded(&key).as_str() {
+                        "id" => read(&mut object, &mut server.id)?,
+                        "name" => read(&mut object, &mut server.name)?,
+                        "server" => read(&mut object, &mut server.server)?,
+                        "dlurl" => read(&mut object, &mut server.download_url)?,
+                        "ulurl" => read(&mut object, &mut server.upload_url)?,
+                        "pingurl" => read(&mut object, &mut server.ping_url)?,
+                        "getipurl" => read(&mut object, &mut server.get_ip_url)?,
+                        "sponsorname" => read(&mut object, &mut server.sponsor_name)?,
+                        "sponsorurl" => read(&mut object, &mut server.sponsor_url)?,
+                        _ => {
+                            object.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(server)
+            }
+        }
+
+        /// Reads the value of a key into its field. A null leaves the field as
+        /// it is, a value of another type is an error.
+        fn read<'de, A, T>(object: &mut A, field: &mut T) -> Result<(), A::Error>
+        where
+            A: MapAccess<'de>,
+            T: Deserialize<'de>,
+        {
+            if let Some(value) = object.next_value()? {
+                *field = value;
+            }
+            Ok(())
+        }
+
+        object.deserialize_map(ServerVisitor)
+    }
+}
+
+/// A key in lower case, the way Go's JSON decoder compares it: the long s,
+/// U+017F, counts as an s. Go also takes U+212A for a k, but no name here has one.
+fn folded(key: &str) -> String {
+    key.chars()
+        .map(|c| match c {
+            '\u{17f}' => 's',
+            c => c.to_ascii_lowercase(),
+        })
+        .collect()
 }
 
 /// Settings shared by the download and upload tests.

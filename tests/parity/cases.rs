@@ -212,6 +212,7 @@ const ODD: &str = "@FIX@/servers-odd.json";
 const NULL: &str = "@FIX@/servers-null.json";
 const WRONG_PORT: &str = "@FIX@/servers-wrong-port.json";
 const WRONG_ADDRESS: &str = "@FIX@/servers-wrong-address.json";
+const KEYS: &str = "@FIX@/servers-keys.json";
 
 /// Reaches the ping and the report without moving any data.
 const NO_TRANSFER: [&str; 6] = [
@@ -849,6 +850,9 @@ fn lists() -> Vec<Case> {
             &[],
         )
         .exit(&[Why::WrongAddress], 1, 0),
+        // Every key in another letter case, and two of them twice. The paths
+        // show only in what the backend is asked for, so this is a whole run.
+        listed("list_keys", KEYS, &["--duration", "1", "--server", "1"]),
         listed("schemeless_list", SCHEMELESS, &["--list"])
         .stdout(
             &[Why::SchemeCase],
