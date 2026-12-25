@@ -1,0 +1,14 @@
+[
+  {
+    "id": 1,
+    "name": "Fixture Live",
+    "server": "http://127.0.0.1:@LIVE@/",
+    "dlURL": "garbage.php",
+    "ulURL": "empty.php",
+    "pingURL": "empty.php",
+    "getIpURL": "getIP.php",
+    "sponsorName": "",
+    "sponsorURL": ""
+  },
+  null
+]

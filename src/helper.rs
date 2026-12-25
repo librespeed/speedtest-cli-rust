@@ -84,11 +84,11 @@ pub async fn do_speed_test(
         let tlog = TelemetryLog::new();
         tlog.set_level(ctx.telemetry.get_level());
 
-        let url = match current_server.get_url() {
-            Ok(url) => url,
-            Err(e) => return Err(report_failure("Failed to get server URL", e)),
+        let hostname = match current_server.get_url() {
+            Ok(url) => url.host_str().unwrap_or_default().to_string(),
+            // A server with a wrong address or none fails its probe below.
+            Err(_) => String::new(),
         };
-        let hostname = url.host_str().unwrap_or_default().to_string();
 
         write_ui!(
             out,

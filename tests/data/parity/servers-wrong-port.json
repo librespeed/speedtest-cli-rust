@@ -1,0 +1,24 @@
+[
+  {
+    "id": 1,
+    "name": "Fixture Live",
+    "server": "http://127.0.0.1:@LIVE@/",
+    "dlURL": "garbage.php",
+    "ulURL": "empty.php",
+    "pingURL": "empty.php",
+    "getIpURL": "getIP.php",
+    "sponsorName": "",
+    "sponsorURL": ""
+  },
+  {
+    "id": 2,
+    "name": "Wrong port",
+    "server": "http://127.0.0.1:99999/",
+    "dlURL": "garbage.php",
+    "ulURL": "empty.php",
+    "pingURL": "empty.php",
+    "getIpURL": "getIP.php",
+    "sponsorName": "",
+    "sponsorURL": ""
+  }
+]

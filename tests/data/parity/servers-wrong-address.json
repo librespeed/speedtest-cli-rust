@@ -1,0 +1,35 @@
+[
+  {
+    "id": 1,
+    "name": "Fixture Live",
+    "server": "http://127.0.0.1:@LIVE@/",
+    "dlURL": "garbage.php",
+    "ulURL": "empty.php",
+    "pingURL": "empty.php",
+    "getIpURL": "getIP.php",
+    "sponsorName": "",
+    "sponsorURL": ""
+  },
+  {
+    "id": 2,
+    "name": "Wrong escape",
+    "server": "http://127.0.0.1:@LIVE@/%zz",
+    "dlURL": "../garbage.php",
+    "ulURL": "../empty.php",
+    "pingURL": "../empty.php",
+    "getIpURL": "../getIP.php",
+    "sponsorName": "",
+    "sponsorURL": ""
+  },
+  {
+    "id": 3,
+    "name": "Wrong address",
+    "server": "http://[::1/",
+    "dlURL": "garbage.php",
+    "ulURL": "empty.php",
+    "pingURL": "empty.php",
+    "getIpURL": "getIP.php",
+    "sponsorName": "",
+    "sponsorURL": ""
+  }
+]
