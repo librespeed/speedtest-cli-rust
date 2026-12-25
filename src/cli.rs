@@ -277,11 +277,18 @@ impl Cli {
 
     /// The CSV delimiter as a single byte.
     ///
+    /// An empty value and a stray line break count as not given, as they do in
+    /// the Go client.
+    ///
     /// The Go client quietly uses the first character of a longer value, and
     /// takes a double quote, which leaves it unable to write any row. Both are
     /// refused here, as is a character outside ASCII, which the CSV writer
     /// cannot use as a delimiter.
     pub fn csv_delimiter_byte(&self) -> anyhow::Result<u8> {
+        let blank = |c: char| c.is_whitespace() && c != '\t' && c != ' ';
+        if self.csv_delimiter.chars().all(blank) {
+            return Ok(b',');
+        }
         match self.csv_delimiter.as_bytes() {
             [b] if *b != b'"' => Ok(*b),
             _ => anyhow::bail!(
@@ -390,8 +397,13 @@ mod tests {
             let cli = Cli::try_parse_from(["librespeed-cli", "--csv-delimiter", value]).unwrap();
             cli.csv_delimiter_byte().map_err(|e| e.to_string())
         };
-        assert_eq!(delimiter("\t"), Ok(b'\t'));
-        for refused in [";;", "\u{e9}", "\""] {
+        for (value, want) in [("\t", b'\t'), (" ", b' '), ("e", b'e')] {
+            assert_eq!(delimiter(value), Ok(want));
+        }
+        for not_given in ["", "\n", "\r\n"] {
+            assert_eq!(delimiter(not_given), Ok(b','), "{not_given:?}");
+        }
+        for refused in [";;", " ;", "\u{e9}", "\""] {
             let err = delimiter(refused).unwrap_err();
             assert!(
                 err.starts_with("--csv-delimiter must be a single ASCII character other than"),
