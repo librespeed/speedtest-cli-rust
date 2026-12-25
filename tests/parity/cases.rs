@@ -22,6 +22,7 @@ pub enum Why {
     CsvQuoting,
     TelemetryStatus,
     SchemelessPort,
+    WrongAddress,
     SchemeCase,
     NumbersRefused,
     SingleDash,
@@ -48,6 +49,7 @@ impl Why {
             Why::CsvQuoting => "**CSV quoting follows the csv crate.**",
             Why::TelemetryStatus => "**A telemetry reply other than 2xx fails the upload.**",
             Why::SchemelessPort => "**Scheme-less server URLs with a port work.**",
+            Why::WrongAddress => "**A wrong address in a server list costs only that server.**",
             Why::SchemeCase => "**A server URL's scheme keeps its case.**",
             Why::NumbersRefused => "**Numbers the Go client cannot act on are refused.**",
             Why::SingleDash => "`-json` is not `--json`: long options take two dashes.",
@@ -207,6 +209,9 @@ const HOSTILE: &str = "@FIX@/servers-hostile.json";
 const GARBLED: &str = "@FIX@/servers-garbled.json";
 const EMPTY: &str = "@FIX@/servers-empty.json";
 const ODD: &str = "@FIX@/servers-odd.json";
+const NULL: &str = "@FIX@/servers-null.json";
+const WRONG_PORT: &str = "@FIX@/servers-wrong-port.json";
+const WRONG_ADDRESS: &str = "@FIX@/servers-wrong-address.json";
 
 /// Reaches the ping and the report without moving any data.
 const NO_TRANSFER: [&str; 6] = [
@@ -797,6 +802,53 @@ fn lists() -> Vec<Case> {
             ],
         ),
         listed("odd_list", ODD, &["--list"]),
+        // The second server is a null, so it has no address.
+        listed(
+            "null_server",
+            NULL,
+            &["--duration", "0", "--server", "-1", "--no-download", "--no-upload"],
+        ),
+        // Go takes this port and fails to connect to it.
+        listed(
+            "wrong_port",
+            WRONG_PORT,
+            &["--duration", "0", "--server", "-1", "--no-download", "--no-upload"],
+        )
+        .stderr(
+            &[Why::WrongAddress],
+            &[
+                "Selected server: Wrong port [127.0.0.1]",
+                "Selected server Wrong port (127.0.0.1) is not responding at the moment, try again later",
+            ],
+            &[
+                "Selected server: Wrong port []",
+                "Selected server Wrong port () is not responding at the moment, try again later",
+            ],
+        ),
+        // Only Go cannot parse the second address, and neither client can parse
+        // the third. The backend knows no %zz, so the paths lead out of it.
+        listed(
+            "wrong_address",
+            WRONG_ADDRESS,
+            &["--duration", "0", "--server", "-1", "--no-download", "--no-upload", "--csv"],
+        )
+        .stdout(
+            &[Why::WrongAddress],
+            &[],
+            &[
+                "<TS>,Fixture Live,http://127.0.0.1:<LIVE>/,<NUM>,<NUM>,<NUM>,<NUM>,,127.0.0.1",
+                "<TS>,Wrong escape,http://127.0.0.1:<LIVE>/%zz,<NUM>,<NUM>,<NUM>,<NUM>,,127.0.0.1",
+            ],
+        )
+        .stderr(
+            &[Why::WrongAddress],
+            &[
+                "Error when fetching server list: parse \"http://127.0.0.1:<LIVE>/%zz\": invalid URL escape \"%zz\"",
+                "Terminated due to error: parse \"http://127.0.0.1:<LIVE>/%zz\": invalid URL escape \"%zz\"",
+            ],
+            &[],
+        )
+        .exit(&[Why::WrongAddress], 1, 0),
         listed("schemeless_list", SCHEMELESS, &["--list"])
         .stdout(
             &[Why::SchemeCase],

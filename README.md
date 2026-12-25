@@ -179,6 +179,11 @@ deliberately different.
 - **Scheme-less server URLs with a port work.** `example.com:8080/backend`
   becomes an `http://` URL. Go takes `example.com` for the scheme, and
   `127.0.0.1:8080/` makes it reject the whole list.
+- **A wrong address in a server list costs only that server.** The server
+  counts as not responding and is shown without a host. Go refuses the whole
+  list when it cannot parse one address in it, such as `http://[::1/`, even if
+  another server is picked. An address that Go cannot parse but this client
+  can, such as `http://example.com/%zz`, is measured.
 - **`--interface` works on macOS** through `IP_BOUND_IF`. Go binds interfaces
   on Linux only. `--fwmark` stays Linux-only (`SO_MARK`).
 - **An IPv6 `--source` pings over ICMP.** The target is looked up in the family

@@ -1267,12 +1267,11 @@ fn a_server_list_with_a_null_and_a_wrong_byte_is_read() {
 // and its cause, then the cause alone as the reason the run ended.
 #[test]
 fn a_failed_step_is_reported_with_its_cause() {
-    let path = std::env::temp_dir().join("librespeed-cli-test-bad-url.json");
-    std::fs::write(
-        &path,
-        r#"[{"name":"Bad","server":"http://[not-an-address","id":1,"dlURL":"garbage.php","ulURL":"empty.php","pingURL":"empty.php","getIpURL":"getIP.php","sponsorName":"","sponsorURL":""}]"#,
-    )
-    .expect("write server list");
+    // The answer of the IP lookup breaks off.
+    let backend = MockBackend::start();
+    let path = backend.server_list("cut-getip");
+    let list = std::fs::read_to_string(&path).expect("read server list");
+    std::fs::write(&path, list.replace("getIP.php", "cut-ping.php")).expect("write server list");
 
     let out = run(&["--local-json", path.to_str().unwrap(), "--server", "1"]);
     assert_eq!(out.status.code(), Some(1));
@@ -1280,7 +1279,7 @@ fn a_failed_step_is_reported_with_its_cause() {
     let lines: Vec<&str> = stderr.lines().collect();
     let cause = lines
         .iter()
-        .find_map(|l| l.strip_prefix("Failed to get server URL: "))
+        .find_map(|l| l.strip_prefix("Failed to get IP info: "))
         .unwrap_or_else(|| panic!("no step line in {stderr}"));
     assert_eq!(
         lines.last().copied(),
@@ -1298,6 +1297,9 @@ fn dead_url() -> String {
         .expect("a free port");
     format!("http://127.0.0.1:{port}/")
 }
+
+/// An address that is no URL.
+const WRONG_ADDRESS: &str = "http://[not-an-address";
 
 /// Writes a server list and returns its path; each entry is `(id, name,
 /// server URL, ping URL)`.
@@ -1366,6 +1368,24 @@ fn a_server_that_is_down_fails_the_run_in_every_mode() {
             );
         }
     }
+}
+
+// A server whose address is wrong counts as one that is down, and the error
+// has the address in it.
+#[test]
+fn a_server_with_a_wrong_address_fails_the_run_like_one_that_is_down() {
+    let list = write_server_list(
+        "wrong-address",
+        &[(1, "Wrong", WRONG_ADDRESS.into(), "empty.php")],
+    );
+    let out = run(&["--local-json", list.to_str().unwrap(), "--server", "1"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout_of(&out), "");
+    let msg = failure(&out);
+    let start = format!(
+        "Selected server Wrong () is not responding: invalid server URL: {WRONG_ADDRESS}: "
+    );
+    assert!(msg.starts_with(&start), "{msg}");
 }
 
 /// Writes a server list whose entries name their own transfer URLs, `(id,
@@ -1768,6 +1788,8 @@ fn a_down_server_among_others_leaves_the_run_to_the_ones_that_answer() {
         &[
             (1, "Live", backend.url(), "empty.php"),
             (2, "Dead", dead_url(), "empty.php"),
+            (3, "Nowhere", String::new(), "empty.php"),
+            (4, "Wrong", WRONG_ADDRESS.into(), "empty.php"),
         ],
     );
     let out = run(&[
@@ -1777,6 +1799,10 @@ fn a_down_server_among_others_leaves_the_run_to_the_ones_that_answer() {
         "1",
         "--server",
         "2",
+        "--server",
+        "3",
+        "--server",
+        "4",
         "--duration",
         "0",
         "--no-download",

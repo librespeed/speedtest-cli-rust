@@ -53,7 +53,7 @@ const RUN_TIMEOUT: Duration = Duration::from_secs(120);
 /// normalized away, so this only has to stay below what a CI runner can carry.
 const WORKERS: usize = 4;
 
-const SERVER_LISTS: [(&str, &str); 8] = [
+const SERVER_LISTS: [(&str, &str); 11] = [
     ("servers.json", include_str!("../data/parity/servers.json")),
     (
         "servers-special.json",
@@ -78,6 +78,18 @@ const SERVER_LISTS: [(&str, &str); 8] = [
     (
         "servers-empty.json",
         include_str!("../data/parity/servers-empty.json"),
+    ),
+    (
+        "servers-null.json",
+        include_str!("../data/parity/servers-null.json"),
+    ),
+    (
+        "servers-wrong-port.json",
+        include_str!("../data/parity/servers-wrong-port.json"),
+    ),
+    (
+        "servers-wrong-address.json",
+        include_str!("../data/parity/servers-wrong-address.json"),
     ),
     ("bad.json", include_str!("../data/parity/bad.json")),
 ];
