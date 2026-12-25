@@ -9,7 +9,7 @@ use url::Url;
 
 use crate::cli::Cli;
 use crate::defs::server::TransferOptions;
-use crate::defs::{GetIPResult, Server, TelemetryExtra, TelemetryLog, TelemetryServer};
+use crate::defs::{GetIPResult, RanOver, Server, TelemetryExtra, TelemetryLog, TelemetryServer};
 use crate::http::{HttpClient, IpFamily};
 use crate::output::Output;
 use crate::report::{self, CSVReport, Client, JSONReport, ReportServer};
@@ -85,10 +85,10 @@ pub async fn do_speed_test(
     };
 
     for current_server in servers {
-        // The transfer workers start afresh on every server, so their
-        // connections to the server tested before are not kept open while
-        // this one is measured, whether those transfers worked or not.
-        ctx.client.forget_workers();
+        // Every server starts afresh, so the connections to the server tested
+        // before, or to those probed to pick this one, are not kept open while
+        // it is measured, whether the transfers worked or not.
+        ctx.client.forget_connections();
 
         let tlog = TelemetryLog::new();
         tlog.set_level(ctx.telemetry.get_level());
@@ -209,6 +209,7 @@ pub async fn do_speed_test(
                 .await;
         }
 
+        let mut ran_over = RanOver::default();
         let opts = TransferOptions {
             out,
             use_bytes: cli.bytes,
@@ -219,6 +220,7 @@ pub async fn do_speed_test(
             no_prealloc: cli.no_pre_allocate,
             duration: Duration::from_secs(cli.duration),
             probe_redirected: status.redirected,
+            probe_protocol: status.protocol,
         };
 
         // Download.
@@ -236,7 +238,8 @@ pub async fn do_speed_test(
             );
             out.stream_event(r#"{"event":"phase","phase":"download"}"#);
             let start = Instant::now();
-            let (mbps, bytes) = match current_server.download(ctx.client, &tlog, &opts).await {
+            let result = current_server.download(ctx.client, &tlog, &opts).await;
+            let (mbps, bytes, over) = match result {
                 Ok(v) => v,
                 Err(e) => {
                     // with one server the error that ends the run says it
@@ -258,6 +261,7 @@ pub async fn do_speed_test(
                 go_duration_ms(start.elapsed()),
                 humanize_rate(mbps, cli.bytes, cli.mebibytes)
             );
+            ran_over.merge(over);
             (mbps, bytes)
         };
 
@@ -276,7 +280,8 @@ pub async fn do_speed_test(
             );
             out.stream_event(r#"{"event":"phase","phase":"upload"}"#);
             let start = Instant::now();
-            let (mbps, bytes) = match current_server.upload(ctx.client, &tlog, &opts).await {
+            let result = current_server.upload(ctx.client, &tlog, &opts).await;
+            let (mbps, bytes, over) = match result {
                 Ok(v) => v,
                 Err(e) => {
                     // with one server the error that ends the run says it
@@ -298,7 +303,20 @@ pub async fn do_speed_test(
                 go_duration_ms(start.elapsed()),
                 humanize_rate(mbps, cli.bytes, cli.mebibytes)
             );
+            ran_over.merge(over);
             (mbps, bytes)
+        };
+
+        // What the measurements ran over is reported, which can differ from
+        // what the probe above saw: after a redirect, and in auto mode.
+        let (protocol, tls) = match ran_over.summary() {
+            Some((protocol, tls)) => {
+                if protocol != status.protocol {
+                    write_ui!(out, "Protocol used by the test: {protocol}\n");
+                }
+                (protocol, tls)
+            }
+            None => (status.protocol.to_string(), status.tls.clone()),
         };
 
         if cli.simple {
@@ -378,11 +396,11 @@ pub async fn do_speed_test(
                     url: current_server.server.clone(),
                 },
                 client: Client::new(ip_info),
-                tls: status.tls.as_ref().map(|t| report::TLSReport {
-                    version: t.version.clone(),
-                    cipher: t.cipher.clone(),
+                tls: tls.map(|t| report::TLSReport {
+                    version: t.version,
+                    cipher: t.cipher,
                 }),
-                protocol: status.protocol.to_string(),
+                protocol,
                 bytes_sent: bytes_written,
                 bytes_received: bytes_read,
                 ping: round2(ping),

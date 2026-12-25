@@ -42,7 +42,7 @@ name = "librespeed-cli"
 path = "src/main.rs"
 
 [features]
-default = ["rustls-tls", "http2"]
+default = ["rustls-tls", "http2", "http3"]
 # rustls with the aws-lc-rs crypto provider. Statically linked, no system TLS
 # library needed. AWS-LC has assembly only for x86, x86_64, aarch64, arm and
 # ppc64le and runs portable C elsewhere, which is slow on a core without crypto
@@ -62,6 +62,10 @@ native-tls = ["dep:hyper-tls", "dep:native-tls", "dep:tokio-native-tls"]
 # is refused and h2 is not compiled in, which is what a size-constrained build
 # such as OpenWrt's wants.
 http2 = ["hyper/http2", "hyper-util/http2", "hyper-rustls?/http2"]
+# HTTP/3 for --http-version 3, and for auto, which switches to it where a
+# server advertises it. QUIC speaks TLS through rustls only, so it needs
+# rustls-tls, and it takes HTTP/2 along, as auto tries both.
+http3 = ["http2", "dep:quinn", "dep:h3", "dep:h3-quinn"]
 
 [dependencies]
 anyhow = "1"
@@ -69,6 +73,8 @@ bytes = "1"
 clap = { version = "4", features = ["derive", "string", "wrap_help"] }
 csv = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+h3 = { version = "0.0.9", optional = true }
+h3-quinn = { version = "0.0.12", optional = true }
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
@@ -81,6 +87,7 @@ hyper-tls = { version = "0.6", features = ["alpn"], optional = true }
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "tokio"] }
 libc = "0.2"
 native-tls = { version = "0.2", features = ["alpn"], optional = true }
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"], optional = true }
 rand = "0.10"
 # 0.23.48 offers the hybrid post-quantum key exchange first. Before it that
 # took the prefer-post-quantum feature, and without it the group came last
@@ -123,5 +130,8 @@ serde_json = "1"
 h2 = "0.4"
 # The TLS server in tests/alpn.rs, so ALPN is checked with either backend.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+# The TLS servers in tests/ran_over.rs. Already in Cargo.lock through
+# hyper-rustls, and built for the tests of every feature set.
+tokio-rustls = { version = "0.26", default-features = false }
 # Paused clock for the connection racing tests.
 tokio = { version = "1", features = ["test-util"] }

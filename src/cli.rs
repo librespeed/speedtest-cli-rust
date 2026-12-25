@@ -7,14 +7,18 @@ use clap::{ArgAction, Parser};
 /// client can carry out.
 const MAX_GO_SECONDS: u64 = i64::MAX as u64 / 1_000_000_000;
 
-/// The `--http-version` text, which says what this build supports.
-#[cfg(feature = "http2")]
+/// The `--http-version` text, which says what this build supports. With
+/// HTTP/3 it is Go's, apart from the proxy, which this client does not use.
+#[cfg(feature = "http3")]
+const HTTP_VERSION_HELP: &str = "HTTP VERSION for test servers: 1.1, 2, 3, or auto to switch to \
+                                 HTTP/3 when advertised and fall back if it fails. HTTP/3 needs \
+                                 https (see --secure)";
+#[cfg(all(feature = "http2", not(feature = "http3")))]
 const HTTP_VERSION_HELP: &str = "HTTP VERSION for test servers: 1.1, 2, or auto to use HTTP/2 \
-                                 where TLS negotiates it. HTTP/3 is not supported yet";
+                                 where TLS negotiates it. This build has no HTTP/3";
 #[cfg(not(feature = "http2"))]
 const HTTP_VERSION_HELP: &str = "HTTP VERSION for test servers: 1.1, or auto, which stays on \
-                                 HTTP/1.1 because this build has no HTTP/2. HTTP/3 is not \
-                                 supported yet";
+                                 HTTP/1.1 because this build has no HTTP/2 or HTTP/3";
 
 // Negative numbers are let through to the value parsers, so `--duration -1` is
 // refused as out of range instead of being taken for an unknown option, and
@@ -230,10 +234,10 @@ pub struct Cli {
     #[arg(long, default_value_t = 0, help = "firewall mark to set on socket.")]
     pub fwmark: u32,
 
-    // Go's text names HTTP/3 and proxies, which this client does not have, so
-    // this one says what the build can do. Go's default is auto. A build
-    // without the `http2` feature refuses 2 with an error that says why, and
-    // 3 is refused the same way.
+    // Go's text names proxies, which this client does not use, and this one
+    // says what the build can do. Go's default is auto. A build without the
+    // `http2` feature refuses 2 with an error that says why, and one without
+    // `http3` refuses 3 the same way.
     #[arg(
         long = "http-version",
         value_name = "VERSION",

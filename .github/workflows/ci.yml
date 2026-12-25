@@ -40,6 +40,9 @@ jobs:
       # The default backend without HTTP/2, which no other job tests.
       - if: matrix.os == 'ubuntu-latest'
         run: cargo test --no-default-features --features rustls-tls --verbose
+      # And with HTTP/2 but without HTTP/3.
+      - if: matrix.os == 'ubuntu-latest'
+        run: cargo test --no-default-features --features rustls-tls,http2 --verbose
 
   native-tls:
     name: Test with the OpenSSL backend
@@ -79,6 +82,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo check --all-targets
       - run: cargo check --all-targets --no-default-features --features rustls-tls
+      - run: cargo check --all-targets --no-default-features --features rustls-tls,http2
       - run: cargo check --all-targets --no-default-features --features native-tls
       - run: cargo check --all-targets --no-default-features --features native-tls,http2
 
@@ -201,7 +205,9 @@ jobs:
           # so an entry restores whatever another one built.
           key: ${{ matrix.target }}-${{ matrix.tls }}
       - run: cargo install cross@0.2.5 --locked
-      - run: cross build --release --target ${{ matrix.target }} --no-default-features --features ${{ matrix.tls }}${{ matrix.tls == 'native-tls' && ',native-tls/vendored' || '' }}
+      # rustls builds take HTTP/3 along, and HTTP/2 with it, as the release
+      # binaries do, so QUIC's UDP code is built for each target.
+      - run: cross build --release --target ${{ matrix.target }} --no-default-features --features ${{ matrix.tls }}${{ matrix.tls == 'native-tls' && ',native-tls/vendored' || ',http3' }}
       # Cross.toml turns off a builtin the compiler in the musl images gets
       # wrong, and a build that lost the flag still links and runs.
       - if: matrix.tls == 'rustls-tls'
@@ -209,7 +215,7 @@ jobs:
       # A binary that links can still fail to start, so run it under the image's
       # QEMU runner. --help because cross keeps --version for itself, and without
       # network so that a dropped argument cannot start a real speed test.
-      - run: cross run --release --target ${{ matrix.target }} --no-default-features --features ${{ matrix.tls }}${{ matrix.tls == 'native-tls' && ',native-tls/vendored' || '' }} -- --help | grep '^Usage:'
+      - run: cross run --release --target ${{ matrix.target }} --no-default-features --features ${{ matrix.tls }}${{ matrix.tls == 'native-tls' && ',native-tls/vendored' || ',http3' }} -- --help | grep '^Usage:'
         env:
           CROSS_CONTAINER_OPTS: --network=none
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

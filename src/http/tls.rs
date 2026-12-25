@@ -21,7 +21,7 @@ use crate::http::HttpVersion;
 /// 1.3 the server picks it from the set the client offers. Two otherwise
 /// identical runs can therefore differ several-fold for a reason the numbers
 /// alone do not show.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TlsFacts {
     pub version: String,
     pub cipher: String,
@@ -349,6 +349,15 @@ mod imp {
             Ok(self.config.get_or_init(|| system).clone())
         }
 
+        /// The TLS settings of a QUIC connection: the same trust, offering
+        /// h3 alone.
+        #[cfg(feature = "http3")]
+        pub(crate) fn quic_config(&self) -> anyhow::Result<rustls::ClientConfig> {
+            let mut config = self.client_config()?;
+            config.alpn_protocols = vec![b"h3".to_vec()];
+            Ok(config)
+        }
+
         pub fn connector(
             &self,
             bind: BindOptions,
@@ -374,6 +383,14 @@ mod imp {
                     ))
                 }
                 HttpVersion::Http1 => {}
+                // Every request to a test server goes over QUIC then, so the
+                // TCP connections are those of auto, which nothing opens.
+                #[cfg(feature = "http3")]
+                HttpVersion::Http3 => {
+                    return Ok(ReportingConnector(
+                        builder.enable_all_versions().wrap_connector(bound),
+                    ))
+                }
             }
 
             Ok(ReportingConnector(
@@ -492,5 +509,9 @@ fn plain_h2(version: HttpVersion) -> bool {
 
 #[cfg(not(any(feature = "rustls-tls", feature = "native-tls")))]
 compile_error!("enable exactly one TLS backend: `rustls-tls` (default) or `native-tls`");
+#[cfg(all(feature = "http3", not(feature = "rustls-tls")))]
+compile_error!(
+    "the `http3` feature needs `rustls-tls`, because QUIC speaks TLS through rustls only"
+);
 
 pub use imp::{Config, Connector};

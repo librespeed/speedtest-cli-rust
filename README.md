@@ -74,6 +74,11 @@ HTTP/2 is the `http2` feature, on by default. `--no-default-features` drops it
 as well, so name it again if HTTP/2 is wanted. A build without it is smaller,
 stays on HTTP/1.1 under `--http-version auto` and refuses `--http-version 2`.
 
+HTTP/3 is the `http3` feature, also on by default. It brings `http2` along and
+needs `rustls-tls`, because quinn, the QUIC library, speaks TLS through rustls
+only. A build without it refuses `--http-version 3`, and its `auto` never
+leaves TCP.
+
 The `rustls-tls` build compiles AWS-LC from the source its crate carries. If
 it finds an installed AWS-LC through `OPENSSL_DIR` or pkg-config, it links
 that one instead, and `AWS_LC_SYS_USE_SYSTEM=0` turns the search off.
@@ -103,8 +108,8 @@ The Go client cannot run on 32-bit PowerPC, because Go targets only `ppc64` and
 `powerpc-unknown-linux-muslspe`, so this port also covers Turris 1.x.
 
 The OpenWrt package `librespeed-cli-rust` builds the `native-tls` backend with
-`--no-default-features` and depends on `libopenssl`. That leaves HTTP/2 out,
-as in the Turris build below, while a plain `cargo build` has it.
+`--no-default-features` and depends on `libopenssl`. That leaves HTTP/2 and
+HTTP/3 out, as in the Turris build below, while a plain `cargo build` has both.
 
 To build for Turris 1.x by hand:
 
@@ -192,17 +197,18 @@ deliberately different.
 - **HTTP/1.1 by default.** `--http-version` starts at `1.1` for the test
   servers, where Go starts at `auto`. Uploads to nginx over HTTP/2 measured
   about 30 % slower on 500 Mbit/s and 1 Gbit/s links with 10 to 20 ms of
-  delay, in both clients. The server list and telemetry go over `auto`, as in
-  Go.
-- **No HTTP/3 yet.** `--http-version 3` is refused, `auto` stays on HTTP/2
-  and HTTP/1.1, and `--help` says so. Go switches to HTTP/3 where a server
-  advertises it.
-- **The report names what the probe ran over.** Its protocol and TLS come
-  from the connection that answered the probe. Go looks again after the
-  transfers, and if its listed host answered them over something else, it
-  prints `Protocol used by the test:` and reports that. Redirect answers count
-  there, so Go can report HTTP/1.1 without TLS for data that came over HTTP/2
-  and TLS.
+  delay, in both clients. The server list and telemetry go over `auto` on TCP,
+  as in Go.
+- **HTTP/3 only in builds with `http3`.** A build without the feature, which
+  every `native-tls` build is, refuses `--http-version 3`, its `auto` stays on
+  HTTP/2 and HTTP/1.1, and `--help` says so. Go always has HTTP/3.
+- **No TLS in the report over HTTP/3.** quinn does not say which cipher the
+  handshake agreed on, so a test that ran over HTTP/3 has no `tls` in its JSON
+  report. Go reports TLS 1.3 and the cipher.
+- **A slow uplink can read higher over HTTP/3.** Both clients count what they
+  send, and quinn sends more into a slow link than quic-go does. On a
+  500 kbit/s uplink an upload over HTTP/3 read about 0.8 Mbit/s here and 0.5
+  to 0.6 in Go. At 10 and 20 Mbit/s it read 5 to 10 % above Go.
 - **`--http-version` also holds after a redirect.** A redirect to another host
   or port is followed over the version asked for. Go sends it over its
   default, so under `--http-version 1.1` a test redirected elsewhere can run
