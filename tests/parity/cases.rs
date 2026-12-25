@@ -337,7 +337,7 @@ fn failures() -> Vec<Case> {
                 "Error when sending telemetry data: Post \"http://127.0.0.1:<DEAD>/results/telemetry.php\": dial tcp 127.0.0.1:<DEAD>: connect: connection refused",
             ],
             &[
-                "Error when sending telemetry data: client error (Connect)",
+                "Error when sending telemetry data: client error (Connect): Connection refused (os error <ERRNO>)",
             ],
         ),
     ]
