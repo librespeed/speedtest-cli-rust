@@ -311,6 +311,12 @@ pub(crate) fn client_builder(
     // `HttpClient::worker`).
     let mut builder = Client::builder(TokioExecutor::new());
     builder.pool_max_idle_per_host(concurrent + 2);
+    // An OpenSSL stream takes a single buffer, so hyper would first copy some
+    // 400 KiB of the body into one for it. That gains nothing, because OpenSSL
+    // writes one TLS record per call either way.
+    if tls::OPENSSL {
+        builder.http1_writev(true);
+    }
 
     #[cfg(feature = "http2")]
     if version.has_h2() {

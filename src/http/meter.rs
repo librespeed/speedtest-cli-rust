@@ -141,7 +141,8 @@ impl<S: hyper::rt::Write + Unpin> hyper::rt::Write for MeteredStream<S> {
     /// Forwarded, and not merely for tidiness: a stream that says it cannot
     /// take a vector of buffers makes hyper copy every byte of every body into
     /// a buffer of its own before writing it, which on the upload path is the
-    /// whole payload, over and over.
+    /// whole payload, over and over. For OpenSSL `client_builder` turns that
+    /// off.
     fn is_write_vectored(&self) -> bool {
         self.inner.is_write_vectored()
     }

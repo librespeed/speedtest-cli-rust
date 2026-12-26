@@ -16,6 +16,7 @@ use url::Url;
 use crate::defs::bytes_counter::{random_data, BytesCounter};
 use crate::defs::telemetry::TelemetryLog;
 use crate::defs::{leading_address, GetIPResult};
+use crate::http::tls::OPENSSL;
 use crate::http::{HttpClient, IpFamily, RequestBody};
 use crate::output::Output;
 use crate::ping::{compute_jitter, icmp_rtts, resolve_host};
@@ -38,8 +39,13 @@ const SENDING_PROOF: Duration = Duration::from_millis(250);
 /// The chunk size the upload body is fed to the connection in. hyper takes a
 /// whole chunk whenever its write buffer has room and writes up to sixteen of
 /// them at once, so this is the granularity of the upload's write syscalls, not
-/// their size.
+/// their size. With OpenSSL every chunk is a write of its own, and 16 KiB is as
+/// much as a TLS record holds.
 const UPLOAD_CHUNK: usize = 16 * 1024;
+/// The chunk size of the endless body of `--no-pre-allocate`. hyper writes a
+/// chunk header before each and a line end after it. With OpenSSL both are TLS
+/// records of their own, so there the chunks are larger.
+const FILLER_CHUNK: usize = if OPENSSL { 64 * 1024 } else { UPLOAD_CHUNK };
 
 /// A speed test server, as described by the server list JSON.
 #[derive(Debug, Default, Clone, Serialize)]
@@ -1405,7 +1411,7 @@ mod upload_body {
     use bytes::Bytes;
     use http_body::{Body, Frame, SizeHint};
 
-    use super::{SENDING_PROOF, UPLOAD_CHUNK};
+    use super::{FILLER_CHUNK, SENDING_PROOF, UPLOAD_CHUNK};
     use crate::defs::bytes_counter::{random_data, BytesCounter};
 
     /// What one upload request has sent, counted into the phase total as
@@ -1522,7 +1528,7 @@ mod upload_body {
             // Only the endless stream ever sends the filler.
             let filler = match payload {
                 Some(_) => Bytes::new(),
-                None => Bytes::from(random_data(UPLOAD_CHUNK)),
+                None => Bytes::from(random_data(FILLER_CHUNK)),
             };
             Self {
                 payload,
@@ -1593,7 +1599,7 @@ mod upload_body {
                 with_payload.filler.is_empty(),
                 "filler was generated for a pre-allocated payload"
             );
-            assert_eq!(UploadBody::new(None, sent).filler.len(), UPLOAD_CHUNK);
+            assert_eq!(UploadBody::new(None, sent).filler.len(), FILLER_CHUNK);
         }
     }
 }
@@ -1679,10 +1685,17 @@ mod tests {
 
 #[cfg(test)]
 mod transfer_tests {
+    use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+
+    use hyper_util::client::legacy::connect::{Connected, Connection};
 
     use super::*;
-    use crate::http::{BindOptions, HttpClient, TlsSettings};
+    use crate::http::{
+        client_builder, BindOptions, HttpClient, HttpVersion, MeteredConnector, ReqBody,
+        TlsSettings, WriteMeter,
+    };
 
     /// Answers every request only after `delay`, so a stream completes only if
     /// nothing cancels it while it waits. Returns the address it listens on.
@@ -2152,125 +2165,130 @@ mod transfer_tests {
         );
     }
 
+    /// What the peer of a `Stalled` connection takes before it stops reading.
+    /// Not a whole number of the batches hyper queues: a budget ending on that
+    /// boundary would leave nothing queued.
+    const TAKES: usize = 300_000;
+
+    /// A connection whose peer takes `TAKES` bytes and then nothing more, and
+    /// never answers. It is its own connector.
+    #[derive(Clone, Default)]
+    struct Stalled {
+        /// Whether it says that it takes several buffers at once, as a TCP
+        /// stream does.
+        vectored: bool,
+        taken: Arc<AtomicUsize>,
+        /// The largest buffer it was handed.
+        largest: Arc<AtomicUsize>,
+    }
+
+    impl hyper::rt::Read for Stalled {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: hyper::rt::ReadBufCursor<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl hyper::rt::Write for Stalled {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.largest.fetch_max(buf.len(), Ordering::SeqCst);
+            let n = buf.len().min(TAKES - self.taken.load(Ordering::SeqCst));
+            if n == 0 {
+                return Poll::Pending;
+            }
+            self.taken.fetch_add(n, Ordering::SeqCst);
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            self.vectored
+        }
+    }
+
+    impl Connection for Stalled {
+        fn connected(&self) -> Connected {
+            Connected::new()
+        }
+    }
+
+    impl tower_service::Service<http::Uri> for Stalled {
+        type Response = Self;
+        type Error = std::io::Error;
+        type Future = std::future::Ready<std::io::Result<Self>>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _: http::Uri) -> Self::Future {
+            std::future::ready(Ok(self.clone()))
+        }
+    }
+
+    /// Uploads `payload`, or an endless body without one, until `connection`
+    /// takes no more.
+    async fn upload_until_stalled(
+        connection: &Stalled,
+        meter: &Arc<WriteMeter>,
+        counter: &Arc<BytesCounter>,
+        payload: Option<Bytes>,
+    ) {
+        let client = client_builder(1, HttpVersion::Http1)
+            .build::<_, ReqBody>(MeteredConnector::new(connection.clone(), meter.clone()));
+        let sent = Arc::new(SentBytes::new(counter.clone(), 0));
+        let request = http::Request::post("http://stalled.invalid/")
+            .body(BodyExt::boxed(UploadBody::new(payload, sent)))
+            .unwrap();
+        // Nothing ever answers, so this only ends at the timeout.
+        let _ = tokio::time::timeout(Duration::from_millis(500), client.request(request)).await;
+        assert_eq!(
+            connection.taken.load(Ordering::SeqCst),
+            TAKES,
+            "the connection took less than it could"
+        );
+    }
+
     /// hyper takes upload frames while its write buffer has room, which runs
     /// ahead of writing them, and each frame is counted as it is taken. Without
-    /// the ceiling that queue is reported as sent: hyper writes sixteen frames
-    /// at a time, and on a slow uplink filling the queue is most of what a
-    /// window does.
+    /// the ceiling that queue is reported as sent: it holds hundreds of
+    /// kilobytes, and on a slow uplink filling it is most of what a window
+    /// does.
     #[tokio::test]
     async fn an_upload_counts_no_more_than_the_connection_wrote() {
-        use crate::http::MeteredConnector;
-        use hyper_util::client::legacy::connect::{Connected, Connection};
-        use std::pin::Pin;
-        use std::task::{Context, Poll};
-
-        /// What the peer takes before it stops reading. Not a whole number of
-        /// 16-frame batches: hyper also stops at 16 queued buffers, and a
-        /// budget ending on that boundary would leave nothing queued.
-        const TAKES: usize = 300_000;
-
-        /// A connection whose peer takes `TAKES` bytes and then nothing more,
-        /// and never answers.
-        struct Stalled(Arc<AtomicUsize>);
-
-        impl hyper::rt::Read for Stalled {
-            fn poll_read(
-                self: Pin<&mut Self>,
-                _: &mut Context<'_>,
-                _: hyper::rt::ReadBufCursor<'_>,
-            ) -> Poll<std::io::Result<()>> {
-                Poll::Pending
-            }
-        }
-
-        impl hyper::rt::Write for Stalled {
-            fn poll_write(
-                self: Pin<&mut Self>,
-                _: &mut Context<'_>,
-                buf: &[u8],
-            ) -> Poll<std::io::Result<usize>> {
-                let n = buf.len().min(TAKES - self.0.load(Ordering::SeqCst));
-                if n == 0 {
-                    return Poll::Pending;
-                }
-                self.0.fetch_add(n, Ordering::SeqCst);
-                Poll::Ready(Ok(n))
-            }
-
-            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-
-            fn poll_shutdown(
-                self: Pin<&mut Self>,
-                _: &mut Context<'_>,
-            ) -> Poll<std::io::Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-
-            // As a TCP stream does, so hyper buffers the way it would for one.
-            fn is_write_vectored(&self) -> bool {
-                true
-            }
-        }
-
-        impl Connection for Stalled {
-            fn connected(&self) -> Connected {
-                Connected::new()
-            }
-        }
-
-        #[derive(Clone)]
-        struct Connect(Arc<AtomicUsize>);
-
-        impl tower_service::Service<http::Uri> for Connect {
-            type Response = Stalled;
-            type Error = std::io::Error;
-            type Future = std::future::Ready<std::io::Result<Stalled>>;
-
-            fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-                Poll::Ready(Ok(()))
-            }
-
-            fn call(&mut self, _: http::Uri) -> Self::Future {
-                std::future::ready(Ok(Stalled(self.0.clone())))
-            }
-        }
-
         // The same upload twice: without the ceiling to show the queue is
         // counted, and with it.
         let mut counted = Vec::new();
         for ceiling in [false, true] {
-            let taken = Arc::new(AtomicUsize::new(0));
-            let meter = Arc::new(crate::http::WriteMeter::new());
-            let client = crate::http::client_builder(1, crate::http::HttpVersion::Http1)
-                .build::<_, crate::http::ReqBody>(MeteredConnector::new(
-                Connect(taken.clone()),
-                meter.clone(),
-            ));
+            let connection = Stalled {
+                vectored: true,
+                ..Stalled::default()
+            };
+            let meter = Arc::new(WriteMeter::new());
             let mut counter = BytesCounter::new();
             if ceiling {
                 counter.set_wire(meter.clone());
             }
             let counter = Arc::new(counter);
-            let body = BodyExt::boxed(UploadBody::new(
-                None,
-                Arc::new(SentBytes::new(counter.clone(), 0)),
-            ));
-            let request = http::Request::post("http://stalled.invalid/")
-                .body(body)
-                .unwrap();
-            // Nothing ever answers, so this only ends at the timeout.
-            let _ = tokio::time::timeout(Duration::from_millis(500), client.request(request)).await;
+            upload_until_stalled(&connection, &meter, &counter, None).await;
 
-            let taken = taken.load(Ordering::SeqCst) as u64;
-            assert_eq!(
-                taken, TAKES as u64,
-                "the connection took less than it could"
-            );
             assert_eq!(
                 meter.written(),
-                taken,
+                TAKES as u64,
                 "the meter counted something other than what the peer took"
             );
             counted.push(counter.total());
@@ -2288,6 +2306,26 @@ mod transfer_tests {
             "{} bytes were counted, more than the {TAKES} the connection wrote",
             counted[1]
         );
+    }
+
+    /// Left to itself, hyper copies the body into a buffer of its own for a
+    /// connection that takes one buffer at a time. For OpenSSL it must not, see
+    /// `client_builder`.
+    #[tokio::test]
+    async fn an_upload_is_not_copied_into_one_buffer_for_openssl() {
+        let payload = Bytes::from(vec![0; 2 * TAKES]);
+        for (payload, chunk) in [(Some(payload), UPLOAD_CHUNK), (None, FILLER_CHUNK)] {
+            let connection = Stalled::default();
+            let meter = Arc::new(WriteMeter::new());
+            let counter = Arc::new(BytesCounter::new());
+            upload_until_stalled(&connection, &meter, &counter, payload).await;
+            let largest = connection.largest.load(Ordering::SeqCst);
+            assert_eq!(
+                largest > chunk,
+                !OPENSSL,
+                "the largest write was {largest} bytes with chunks of {chunk}"
+            );
+        }
     }
 
     /// The phase asks for the ceiling, which is the half of the accounting the
