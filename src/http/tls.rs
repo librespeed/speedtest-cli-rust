@@ -14,6 +14,18 @@
 use crate::http::connector::{BindOptions, BoundConnector};
 use crate::http::HttpVersion;
 
+/// Whether the TLS streams are OpenSSL's, which write one TLS record per call.
+/// On macOS and Windows native-tls uses the library of the system. Apple's
+/// writes a large buffer at once, and the one of Windows was not measured.
+pub(crate) const OPENSSL: bool = cfg!(all(
+    feature = "native-tls",
+    not(any(
+        feature = "rustls-tls",
+        target_vendor = "apple",
+        target_os = "windows"
+    ))
+));
+
 /// What a connection's TLS handshake settled on.
 ///
 /// Carried into the report as well as logged: on hardware without AES

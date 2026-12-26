@@ -65,7 +65,7 @@ impl BytesCounter {
     /// The meter counts request heads and chunk framing along with body bytes,
     /// so as a measure of body bytes written it is high by the overhead: a
     /// head is 119 bytes for the request this client sends, and chunk framing
-    /// is 8 bytes per 16 KiB frame. That is the whole error this leaves -- the
+    /// at most 8 bytes per 16 KiB. That is the whole error this leaves -- the
     /// total lands between what the connections wrote of the body and that
     /// plus the overhead -- and a request the peer took whole is counted
     /// exactly, its body bytes alone being fewer than head and body together.
