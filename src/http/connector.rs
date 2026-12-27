@@ -221,6 +221,52 @@ async fn connect_one(addr: SocketAddr, opts: &BindOptions) -> io::Result<TcpStre
     socket.connect(addr).await
 }
 
+/// The receive buffer a QUIC connection asks for, as large as quic-go wants
+/// it. What arrives while it is full is lost, and the server slows down. Linux
+/// has room for about 90 full packets by default, 1 ms of a 1 Gbit/s download.
+/// The send buffer stays as it is, since what waits there counts as sent.
+#[cfg(feature = "http3")]
+const UDP_RECEIVE_BUFFER: usize = 7 << 20;
+
+/// Opens the UDP socket of a QUIC connection to `addr`, bound by the same
+/// options as a TCP connection to it, as the Go client binds it. The caller
+/// has checked that a source address is of `addr`'s family.
+#[cfg(feature = "http3")]
+pub(crate) fn udp_socket(addr: &SocketAddr, opts: &BindOptions) -> io::Result<std::net::UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    let domain = if addr.is_ipv4() {
+        Domain::IPV4
+    } else {
+        Domain::IPV6
+    };
+    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    let sock = SockRef::from(&socket);
+    if let Some(iface) = &opts.interface {
+        bind_to_interface(&sock, iface, addr)?;
+    }
+    if opts.fwmark > 0 {
+        set_fwmark(&sock, opts.fwmark)?;
+    }
+    let local = match opts.source {
+        Some(src) => SocketAddr::new(src, 0),
+        None if addr.is_ipv4() => SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), 0),
+        None => SocketAddr::new(std::net::Ipv6Addr::UNSPECIFIED.into(), 0),
+    };
+    socket.bind(&local.into())?;
+    socket.set_nonblocking(true)?;
+    // A buffer this large already is left alone, since Linux would cut it to
+    // net.core.rmem_max. Otherwise the system grants what it allows, or refuses
+    // and keeps its own size. As root on Linux Go also goes past the limit.
+    if socket
+        .recv_buffer_size()
+        .is_ok_and(|size| size < UDP_RECEIVE_BUFFER)
+    {
+        let _ = socket.set_recv_buffer_size(UDP_RECEIVE_BUFFER);
+    }
+    Ok(socket.into())
+}
+
 fn timed_out() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "connection timed out")
 }
@@ -821,6 +867,25 @@ mod tests {
         assert_eq!(stream.local_addr().unwrap().ip(), source);
         let (_, peer) = listener.accept().await.unwrap();
         assert_eq!(peer.ip(), source);
+    }
+
+    /// The system's own size loses packets of a fast download. FreeBSD 14
+    /// refuses as much as this, so it is not among the systems here.
+    #[cfg(all(
+        feature = "http3",
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
+    #[test]
+    fn a_quic_socket_has_a_larger_receive_buffer() {
+        let plain = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let quic = udp_socket(&addr("127.0.0.1:1"), &BindOptions::default()).unwrap();
+
+        let plain = SockRef::from(&plain).recv_buffer_size().unwrap();
+        let quic = SockRef::from(&quic).recv_buffer_size().unwrap();
+        assert!(
+            quic > plain || plain >= UDP_RECEIVE_BUFFER,
+            "{quic} bytes, and {plain} without asking"
+        );
     }
 
     /// A source address cannot be bound to a socket of the other family.
